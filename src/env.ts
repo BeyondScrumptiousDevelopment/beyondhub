@@ -15,6 +15,13 @@ export interface Env {
   FREEAGENT_CLIENT_SECRET?: string;
   /** Set to https://api.sandbox.freeagent.com/v2 to try things against a FreeAgent sandbox account. */
   FREEAGENT_API_BASE?: string;
+  /** From a Google Cloud OAuth client (Web application). Optional: the Gmail section is hidden without them. */
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  /** Local development only, alongside DEV_USER_EMAIL: a test server standing in for Google. */
+  GOOGLE_TEST_BASE?: string;
+  /** The staff address, used in links in reminders (default hub.beyondscrumptious.com). */
+  HUB_HOST?: string;
   /** Comma-separated emails allowed to change the SOP, prices, settings and FreeAgent, and to delete. */
   ADMIN_EMAILS?: string;
   /** Cap on Claude drafts per 24 hours across everyone (default 200). */

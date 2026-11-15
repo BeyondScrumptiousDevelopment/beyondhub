@@ -32,6 +32,8 @@
   ],
   // Per-person request limits (period is 10 or 60 seconds). The namespace ids just need to be
   // unique within the Cloudflare account.
+  // Every five minutes: read new Gmail, send notifications and the morning summary.
+  "triggers": { "crons": ["*/5 * * * *"] },
   "ratelimits": [
     { "name": "API_LIMITER", "namespace_id": "4101", "simple": { "limit": 300, "period": 60 } },
     { "name": "DRAFT_LIMITER", "namespace_id": "4102", "simple": { "limit": 10, "period": 60 } }
@@ -55,5 +57,6 @@
     // Set to "true" to let clients sign at the address above. The T&Cs PDF at /terms works either way.
     "ONLINE_SIGNING": "false"
   }
-  // Secret (set with `npx wrangler secret put ANTHROPIC_API_KEY`): ANTHROPIC_API_KEY
+  // Secrets (set in the Cloudflare dashboard or with `npx wrangler secret put NAME`): ANTHROPIC_API_KEY,
+  // FREEAGENT_CLIENT_ID, FREEAGENT_CLIENT_SECRET, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
 }

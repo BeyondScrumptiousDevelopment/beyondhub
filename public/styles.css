@@ -40,6 +40,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
   margin: 0;
   font: 15px/1.5 var(--font-body);
@@ -159,6 +160,22 @@ pre.raw { white-space: pre-wrap; word-break: break-word; max-height: 400px; over
   .hero::after { width: 70px; height: 140px; }
   .hero .hello { font-size: 26px; }
 }
+
+/* ---------- Pipeline and emails ---------- */
+.board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(220px, 1fr); gap: 12px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 12px; }
+.stage { background: var(--soft); border: 1px solid var(--border); border-radius: 10px; padding: 10px; min-width: 0; }
+.stage-head { display: flex; justify-content: space-between; align-items: baseline; }
+.stage-hint { margin-bottom: 8px; }
+.stage-empty { margin: 4px 0; }
+.card { display: block; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-top: 8px; text-decoration: none; color: var(--text); }
+.card:hover { border-color: var(--powder); }
+.card .row { flex-wrap: nowrap; }
+.timeline { display: flex; flex-direction: column; gap: 8px; }
+.email { display: block; text-decoration: none; color: var(--text); border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px; padding: 8px 10px; }
+.email.in { border-left-color: var(--powder); }
+.email.out { border-left-color: var(--slate); background: var(--soft); }
+.email:hover { border-color: var(--powder); }
+@media (max-width: 640px) { .board { grid-auto-columns: 80%; } }
 
 /* Admin-only controls (the server also refuses these actions for non-admins). */
 .admin-note { display: none; color: var(--muted); font-size: 13px; }

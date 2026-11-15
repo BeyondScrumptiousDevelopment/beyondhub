@@ -5,6 +5,7 @@ A private web app at `hub.beyondscrumptious.com` for quotes, invoices, booking a
 - **Email in a WhatsApp chat export** (or paste it into the app). Claude reads the conversation and drafts a quote.
 - **Your SOP and price list live in the app**, and anyone on the team can edit them. Claude only uses prices from the price list. Anything else is highlighted for a person to price.
 - **Edit every quote** before it goes out: lines, quantities, prices, discount, VAT, deposit and notes. Then print it or save it as a PDF, and copy a ready-made WhatsApp reply.
+- **Gmail and a booking pipeline:** emails with clients show on each booking, every booking sits in a pipeline stage, and you get reminders and phone notifications when a client is waiting for a reply.
 - **Only people with a `@beyondscrumptious.com` email** can open the app or email enquiries into it.
 
 It runs on Cloudflare: a Worker, a D1 database, Email Routing and Cloudflare Access. Everything stays on Cloudflare's free tiers. The only running cost is the Claude API.
@@ -27,6 +28,10 @@ Staff browser ──Cloudflare Access sign-in──▶ Worker (src/index.ts) ─
 | `src/claude.ts` | The drafting prompt and the quote format Claude must return |
 | `src/pricing.ts` | Totals, and replacing prices with the price list's prices |
 | `src/email.ts` | Reads inbound emails and WhatsApp exports (`.txt`, or `.zip` from an iPhone) |
+| `src/gmail.ts` | The Gmail connection: reads new mail, files it against bookings, labels threads, sends the morning summary |
+| `src/pipeline.ts` | Works out each booking's pipeline stage |
+| `src/reminders.ts` | Unanswered-email reminders, notifications and the morning summary (runs every five minutes) |
+| `src/webpush.ts` | Phone and browser notifications (standard Web Push, no outside service) |
 | `public/` | The web app |
 | `migrations/` | Database schema |
 
@@ -109,6 +114,27 @@ npx wrangler secret put FREEAGENT_CLIENT_SECRET
 
 The app can do whatever the FreeAgent user who clicked Allow can do, but it only ever reads contacts and creates contacts and estimates. To cut access off, click **Disconnect** in Settings, or revoke the app in FreeAgent.
 
+### 6. Gmail (optional)
+
+This connects the inbox that receives hello@ and naavyen@ (they share one inbox, so one connection covers both). It's free: it uses Google's own Gmail API.
+
+1. Go to [console.cloud.google.com](https://console.cloud.google.com), signed in as naavyen@beyondscrumptious.com, and create a project called `Beyond Hub`.
+2. **APIs & Services → Library**: search for **Gmail API** and click **Enable**.
+3. **APIs & Services → OAuth consent screen** (also called **Google Auth Platform**): choose **Internal**. That means only @beyondscrumptious.com accounts can use it, and Google doesn't need to review it. App name `Beyond Hub`, support email your own. Under **Data access** (Scopes), add `https://www.googleapis.com/auth/gmail.modify`.
+4. **APIs & Services → Credentials → Create credentials → OAuth client ID**:
+   - **Application type:** Web application
+   - **Name:** `Beyond Hub`
+   - **Authorised redirect URI:** `https://hub.beyondscrumptious.com/api/gmail/callback`
+5. Copy the **Client ID** and **Client secret** into Cloudflare as secrets named `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (**Workers & Pages → beyondhub-quotes → Settings → Variables and Secrets**, type **Secret**).
+6. In the hub, go to **Settings → Connect Gmail**, choose naavyen@beyondscrumptious.com and click **Allow**.
+
+What it does with your mail:
+
+- Every five minutes it reads new mail. It keeps only emails with clients (anyone whose email address is on a quote) and new enquiries (people writing in to the inbox for the first time). Internal mail, newsletters, promotions and automatic notifications are skipped. It stores the sender, recipients, subject, time and Gmail's one-line preview, never the full email.
+- When first connected it reads the last 30 days, a few dozen emails per run, so it catches up over the first hour or so.
+- Client threads get a Gmail label showing their pipeline stage, under **Beyond Hub** (for example **Beyond Hub/Deposit paid**). Switch this off under **Settings → Reminders**.
+- To cut access off, click **Disconnect Gmail** in Settings, or remove the app at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+
 ### Deploying updates without a terminal
 
 Connect the Worker to GitHub once, in **Workers & Pages → beyondhub-quotes → Settings → Build → Connect**:
@@ -123,19 +149,37 @@ After that, every push to that branch applies any new database migrations and de
 
 1. The SOP, price list and settings come pre-loaded from the Cake and Dessert Stations SOPs (`migrations/0002_beyond_scrumptious_sop.sql`). Check **Settings** (VAT, deposit) and make any changes in the app from then on.
 2. In the WhatsApp Business app, open the chat → tap the contact's name (iPhone) or **⋮ → More** (Android) → **Export chat** → **Without media** → **Mail**, and send it to `quotes@in.beyondscrumptious.com`. Save that address as a contact so it's one tap.
-3. Within about a minute, the draft appears under **Inbox** and **Quotes**. Lines highlighted in yellow need a person to check them.
+3. Within about a minute, the draft appears under **Enquiries** and **Quotes**. Lines highlighted in yellow need a person to check them.
 4. Edit, **Save**, then **Print / PDF** or **Copy** the WhatsApp reply.
 
 You can also paste a chat or upload an export under **New enquiry**.
 
+## Emails, pipeline and reminders
+
+- **Pipeline** shows every booking as a card in its stage: Enquiry (draft quote) → Quoted (sent) → Accepted → Deposit paid → Agreement signed → Prepped → Event done → Paid in full. Bookings move along by themselves as the quote, invoices, agreement and prep sheet change. A card says **Email waiting** when the client is waiting for a reply.
+- **Emails** lists every client email or enquiry waiting for a reply, longest first, and recent conversations. **Open in Gmail** takes you to the thread to reply. A thread leaves the list once you reply (from Gmail, as normal), or when you click **No reply needed** (for a "thanks!" or a receipt).
+- **Each quote** has an **Emails** panel with the whole conversation with that client.
+- **Reminders** (Settings → Reminders, defaults shown):
+  - A client counts as waiting too long after **24 hours**, weekends included.
+  - A **morning summary email** at **08:00** UK time lists emails waiting, overdue and upcoming payments, unsigned agreements and events this week without a prep sheet. It's only sent on days with something to report.
+  - **Notifications** for each new client email, and once when a client has waited past the reply time. None between **22:00 and 07:00**: overnight emails are summed up in one notification at 07:00.
+  - Reminders go to **naavyen@beyondscrumptious.com**. Add other staff there, separated by commas. Only @beyondscrumptious.com addresses are accepted, because reminders include client details.
+- **Turning on notifications** (each person, on each device): Settings → **Turn on notifications** → Allow.
+  - **iPhone or iPad:** open the hub in **Safari**, tap **Share → Add to Home Screen**, open Beyond Hub from your home screen, then turn notifications on in Settings. This needs iOS 16.4 or later.
+  - **Android, Mac or Windows:** turn them on in Chrome, Edge, Firefox or Safari.
+  - **Send a test** checks it's working. Notifications go straight from the hub to Apple, Google or Mozilla's push service, encrypted so only your device can read them.
+
 ## Costs
 
-- Cloudflare Workers, D1, Email Routing and Access (up to 50 users): free tier.
+- Cloudflare Workers, D1, Email Routing and Access (up to 50 users): free tier. The five-minute Gmail check uses a Cron Trigger, which is also free.
+- Gmail API and phone notifications: free.
 - Claude API: pay per use. Each draft sends your SOP, price list and the chat. Expect roughly 3–4p per quote with the default model (`CLAUDE_MODEL` in `wrangler.jsonc`, currently Claude Sonnet 5.5). Switching to `claude-opus-5-5` is more careful but costs about twice as much. Very long chats cost more. The app keeps the most recent ~200,000 characters.
 
 ## Privacy
 
-Chats contain clients' personal data. They're stored in your D1 database and sent to the Claude API to draft the quote. Mention this in your privacy notice. Delete old enquiries from the Inbox when you no longer need them.
+Chats contain clients' personal data. They're stored in your D1 database and sent to the Claude API to draft the quote. Mention this in your privacy notice. Delete old enquiries from Enquiries when you no longer need them.
+
+With Gmail connected, the hub also stores the sender, subject, time and Gmail's one-line preview of emails with clients and enquirers, and can read (but doesn't store) the rest of the connected inbox. Reminders only go to @beyondscrumptious.com addresses.
 
 ## Quotes and invoices on the brand template
 

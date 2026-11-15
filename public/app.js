@@ -143,6 +143,8 @@ function longDate(iso) {
 
 const routes = {
   home: renderHome,
+  pipeline: renderPipeline,
+  emails: renderEmails,
   quotes: renderQuotes,
   new: renderNewEnquiry,
   inbox: renderInbox,
@@ -237,6 +239,7 @@ async function renderHome() {
       ${tile('#/quotes?status=sent', 'Awaiting reply', n(c.awaiting_reply), 'quotes sent to clients')}
       ${tile('#/quotes?status=accepted', 'Accepted this month', n(c.accepted_this_month), `${money(c.accepted_value_this_month)} booked`)}
       ${tile('#/quotes?status=accepted', 'Events coming up', n(c.events_next_30_days), 'in the next 30 days')}
+      ${n(c.gmail_connected) ? tile('#/emails', 'Emails waiting', n(c.emails_waiting), n(c.emails_overdue) ? `${n(c.emails_overdue)} past your reply time` : 'for a reply') : ''}
       ${tile('#/invoices?status=unpaid', 'Unpaid invoices', n(c.unpaid_invoices), `${money(c.unpaid_value)} due${n(c.overdue_invoices) ? ` · ${n(c.overdue_invoices)} overdue` : ''}`)}
     </div>
 
@@ -255,6 +258,12 @@ async function renderHome() {
       </section>
       <section class="panel">
         <h2>Needs your attention</h2>
+        ${(d.waiting_emails || []).map((t) => `
+          <a class="list-row" href="${t.quote_id ? `#/quote/${t.quote_id}` : '#/emails'}">
+            <span class="what"><div>${esc(t.client_name)}</div>
+              <div class="muted">${esc(t.subject) || '(no subject)'} · waiting ${esc(t.waited)}</div></span>
+            <span class="flag">Reply</span>
+          </a>`).join('')}
         ${(d.payments_due || []).map((q) => `
           <a class="list-row" href="#/quote/${q.id}">
             <span class="what"><div>${esc(q.client_name) || 'Client'} · ${esc(q.reference)}</div>
@@ -271,7 +280,7 @@ async function renderHome() {
             <span class="what"><div>${esc(q.client_name) || 'Unknown client'} · ${esc(q.reference)}</div>
               <div class="muted">${q.status === 'sent' ? 'Sent, waiting for a reply' : 'Draft'}${q.event_date ? ' · ' + esc(shortDate(q.event_date)) : ''}</div></span>
             ${q.needs_checking ? '<span class="flag">Check prices</span>' : `<span class="amount">${money(q.total_pence)}</span>`}
-          </a>`).join('') : (d.failed.length || (d.payments_due || []).length ? '' : '<p class="muted">All caught up.</p>')}
+          </a>`).join('') : (d.failed.length || (d.payments_due || []).length || (d.waiting_emails || []).length ? '' : '<p class="muted">All caught up.</p>')}
       </section>
     </div>`;
 
@@ -356,7 +365,7 @@ async function renderNewEnquiry() {
     <h1>New enquiry</h1>
     <div class="panel">
       <p class="muted">Paste the conversation, or upload a WhatsApp export (in the chat: ⋮ / contact name → Export chat → Without media).
-      You can also email the export to your quotes address and it will appear in the Inbox.</p>
+      You can also email the export to your quotes address and it will appear under Enquiries.</p>
       <label>Label (optional)<input id="subject" placeholder="e.g. Sarah – 40th birthday"></label><br>
       <label>Conversation<textarea id="text" class="tall" placeholder="Paste the WhatsApp chat or email here"></textarea></label><br>
       <label>…or upload a WhatsApp export (.txt or .zip)<input id="file" type="file" accept=".txt,.zip,text/plain,application/zip"></label><br>
@@ -388,7 +397,7 @@ async function renderNewEnquiry() {
 async function renderInbox() {
   const rows = await api('/api/enquiries');
   app.innerHTML = `
-    <div class="row"><h1>Inbox</h1><span class="spacer"></span><button id="refresh">Refresh</button></div>
+    <div class="row"><h1>Enquiries</h1><span class="spacer"></span><button id="refresh">Refresh</button></div>
     <div class="panel"><div class="table-wrap"><table>
       <thead><tr><th>Received</th><th>From</th><th>Enquiry</th><th>Status</th><th></th></tr></thead>
       <tbody>${rows.length ? rows.map((r) => `
@@ -515,6 +524,11 @@ async function renderQuote(id) {
         <h2 style="margin-top:0">Invoices</h2>
         <div id="invoice-list"></div>
         <div id="invoice-new"></div>
+      </div>
+
+      <div class="panel" id="emails-panel">
+        <h2 style="margin-top:0">Emails</h2>
+        <div id="email-timeline"><p class="muted">Loading…</p></div>
       </div>
 
       <div class="panel">
@@ -939,6 +953,134 @@ async function renderQuote(id) {
   renderLines();
   renderInvoices().catch((err) => { document.getElementById('invoice-list').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
   renderAgreementBox().catch((err) => { document.getElementById('agreement-box').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
+  renderEmailTimeline(id, q).catch((err) => { document.getElementById('email-timeline').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
+}
+
+// ---------- emails ----------
+
+function gmailLink(account, threadIdValue) {
+  return `https://mail.google.com/mail/u/${encodeURIComponent(account || '0').replace('%40', '@')}/#all/${encodeURIComponent(threadIdValue)}`;
+}
+
+async function renderEmailTimeline(quoteId, q) {
+  const box = document.getElementById('email-timeline');
+  const [data, status] = await Promise.all([api(`/api/quotes/${quoteId}/emails`), api('/api/gmail/status')]);
+  if (!status.connected) {
+    box.innerHTML = '<p class="muted">Connect Gmail under Settings and emails with this client will show here.</p>';
+    return;
+  }
+  if (!data.messages.length) {
+    box.innerHTML = `<p class="muted">${q.client_email
+      ? `No emails with ${esc(q.client_email)} yet. New ones appear within about five minutes.`
+      : "Add the client's email address to the quote and emails with them will show here."}</p>`;
+    return;
+  }
+  const waiting = data.threads.filter((t) => t.last_direction === 'in' && !t.no_reply_needed_at);
+  box.innerHTML = `
+    ${waiting.map((t) => `
+      <div class="warn row" style="margin-bottom:10px">
+        <span><strong>Waiting for a reply:</strong> ${esc(t.subject) || '(no subject)'}</span><span class="spacer"></span>
+        <a class="button" href="${esc(gmailLink(data.account, t.id))}" target="_blank" rel="noopener">Reply in Gmail</a>
+        <button data-no-reply="${esc(t.id)}">No reply needed</button>
+      </div>`).join('')}
+    <div class="timeline">${data.messages.map((m) => `
+      <a class="email ${m.direction === 'in' ? 'in' : 'out'}" href="${esc(gmailLink(data.account, m.thread_id))}" target="_blank" rel="noopener">
+        <div class="row"><strong>${m.direction === 'in' ? esc(m.from_name || m.from_addr) : 'You'}</strong>
+          <span class="muted">${m.direction === 'in' ? 'wrote' : `to ${esc(m.to_addrs.split(',')[0])}`}</span>
+          <span class="spacer"></span><span class="muted">${esc(ukDateTime(m.sent_at))}</span></div>
+        <div>${esc(m.subject) || '(no subject)'}</div>
+        <div class="muted">${esc(m.snippet)}</div>
+      </a>`).join('')}</div>`;
+  box.querySelectorAll('[data-no-reply]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api(`/api/email-threads/${b.dataset.noReply}/no-reply`, { method: 'POST', json: { value: true } });
+      toast('Marked as no reply needed');
+      renderEmailTimeline(quoteId, q);
+    } catch (err) { toast(err.message, true); }
+  }));
+}
+
+async function renderEmails() {
+  const [data, status] = await Promise.all([api('/api/emails'), api('/api/gmail/status')]);
+  const showAll = location.hash.includes('all=1');
+  if (!status.connected) {
+    app.innerHTML = `<h1>Emails</h1><div class="panel"><p>Gmail isn't connected yet.</p>
+      <p class="muted">Once it is, emails with clients and new enquiries show here, and you're reminded about any that haven't had a reply.</p>
+      <a class="button primary" href="#/settings">Go to Settings</a></div>`;
+    return;
+  }
+  const threadRow = (t, waitingRow) => `
+    <tr class="${waitingRow && t.overdue ? 'review' : ''}">
+      <td><strong>${esc(t.client_name || t.client_email)}</strong>${t.client_name ? `<div class="muted">${esc(t.client_email)}</div>` : ''}</td>
+      <td>${esc(t.subject) || '(no subject)'}<div class="muted">${esc(t.last_snippet)}</div></td>
+      <td>${waitingRow ? `${esc(t.waited)}${t.overdue ? '<div class="muted">past your reply time</div>' : ''}`
+        : `${esc(formatDate(t.last_message_at))}<div class="muted">${t.last_direction === 'in' ? (t.no_reply_needed_at ? 'no reply needed' : 'they wrote last') : 'you replied'}</div>`}</td>
+      <td>${t.quote_id ? `<a href="#/quote/${t.quote_id}">${esc(t.quote_reference)}</a>` : '<span class="muted">New enquiry</span>'}</td>
+      <td class="num"><a class="button" href="${esc(gmailLink(data.account, t.id))}" target="_blank" rel="noopener">Open in Gmail</a>
+        ${waitingRow ? `<button data-no-reply="${esc(t.id)}">No reply needed</button>` : ''}</td>
+    </tr>`;
+  app.innerHTML = `
+    <div class="row"><h1>Emails</h1><span class="spacer"></span>
+      <span class="muted">${status.last_sync_at ? `Checked ${esc(ukDateTime(status.last_sync_at))}` : ''}</span>
+      <button id="sync">Check now</button></div>
+    ${status.last_error ? `<div class="warn">${esc(status.last_error)}</div><br>` : ''}
+    ${status.pending ? `<p class="muted">Still reading ${status.pending} older email${status.pending === 1 ? '' : 's'} from Gmail. This finishes on its own over the next few runs.</p>` : ''}
+    <h2>Waiting for a reply</h2>
+    <div class="panel"><div class="table-wrap"><table>
+      <thead><tr><th>From</th><th>Email</th><th>Waiting</th><th>Booking</th><th></th></tr></thead>
+      <tbody>${data.waiting.length ? data.waiting.map((t) => threadRow(t, true)).join('')
+        : '<tr><td colspan="5" class="muted">Nothing waiting. Every client email has a reply.</td></tr>'}</tbody>
+    </table></div>
+    <p class="muted">Highlighted rows have waited longer than ${esc(data.reply_hours)} hours. A thread leaves this list when you reply from Gmail, or when you click "No reply needed".</p></div>
+    <div class="row"><h2>Recent conversations</h2><span class="spacer"></span>
+      <a href="${showAll ? '#/emails' : '#/emails?all=1'}">${showAll ? 'Show fewer' : 'Show all'}</a></div>
+    <div class="panel"><div class="table-wrap"><table>
+      <thead><tr><th>With</th><th>Latest</th><th>When</th><th>Booking</th><th></th></tr></thead>
+      <tbody>${data.recent.length ? data.recent.slice(0, showAll ? 100 : 15).map((t) => threadRow(t, false)).join('')
+        : '<tr><td colspan="5" class="muted">No emails read yet.</td></tr>'}</tbody>
+    </table></div></div>`;
+  document.getElementById('sync').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try {
+      const res = await api('/api/gmail/sync', { method: 'POST' });
+      toast(res.read ? `Read ${res.read} email${res.read === 1 ? '' : 's'}` : 'Up to date');
+      route();
+    } catch (err) { toast(err.message, true); e.target.disabled = false; }
+  });
+  app.querySelectorAll('[data-no-reply]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api(`/api/email-threads/${b.dataset.noReply}/no-reply`, { method: 'POST', json: { value: true } });
+      toast('Marked as no reply needed');
+      route();
+    } catch (err) { toast(err.message, true); }
+  }));
+}
+
+// ---------- pipeline ----------
+
+async function renderPipeline() {
+  const data = await api('/api/pipeline');
+  const hints = {
+    Enquiry: 'Draft quotes', Quoted: 'Sent, waiting for a yes', Accepted: 'Waiting for the deposit', 'Deposit paid': 'Agreement to sign',
+    'Agreement signed': 'Prep sheet to do', Prepped: 'Ready for the day', 'Event done': 'Balance still owed', 'Paid in full': 'All done',
+  };
+  app.innerHTML = `
+    <div class="row"><h1>Pipeline</h1><span class="spacer"></span><a class="button" href="#/quotes">All quotes</a></div>
+    <div class="board">${data.stages.map((s) => `
+      <section class="stage">
+        <div class="stage-head"><strong>${esc(s.stage)}</strong><span class="muted">${s.quotes.length}</span></div>
+        <div class="muted stage-hint">${esc(hints[s.stage] || '')}</div>
+        ${s.quotes.length ? s.quotes.map((q) => `
+          <a class="card" href="#/quote/${q.id}">
+            <div><strong>${esc(q.client_name) || 'Unknown client'}</strong></div>
+            <div class="muted">${[q.event_type, q.event_date ? shortDate(q.event_date) : ''].filter(Boolean).map(esc).join(' · ') || esc(q.reference)}</div>
+            <div class="row" style="gap:6px;margin-top:4px"><span>${money(q.total_pence)}</span>
+              ${q.paid_pence > 0 && q.paid_pence < q.total_pence ? `<span class="muted">${money(q.paid_pence)} paid</span>` : ''}
+              <span class="spacer"></span>${q.emails_waiting ? '<span class="flag">Email waiting</span>' : ''}</div>
+          </a>`).join('') : '<p class="muted stage-empty">None</p>'}
+      </section>`).join('')}</div>
+    <p class="muted">Bookings move along by themselves as quotes are accepted, invoices are paid, agreements are marked signed and prep sheets are filled in.
+      Declined quotes, old drafts and events finished more than 45 days ago are left off.</p>`;
 }
 
 /** "12 November 2026 at 14:05", in UK time, from a database timestamp (which is UTC). */
@@ -1188,8 +1330,13 @@ async function renderPrices() {
 // ---------- settings ----------
 
 async function renderSettings() {
-  const [s, fa, numbering] = await Promise.all([api('/api/settings'), api('/api/freeagent/status'), api('/api/invoice-numbering')]);
+  const [s, fa, numbering, gm, rem] = await Promise.all([
+    api('/api/settings'), api('/api/freeagent/status'), api('/api/invoice-numbering'), api('/api/gmail/status'), api('/api/reminders'),
+  ]);
   const faMessage = new URLSearchParams(location.hash.split('?')[1] || '').get('freeagent');
+  const gmMessage = new URLSearchParams(location.hash.split('?')[1] || '').get('gmail');
+  const hourOptions = (selected) => Array.from({ length: 24 }, (_, h) =>
+    `<option value="${h}"${Number(selected) === h ? ' selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('');
   app.innerHTML = `
     <h1>Settings</h1>
     <div class="panel">
@@ -1249,7 +1396,64 @@ async function renderSettings() {
             <p class="muted">Accepted quotes show a "Send to FreeAgent" button.</p>
             <button id="fa-disconnect" class="danger admin-only">Disconnect</button>`
         : '<p class="muted">Click Connect, sign in to FreeAgent and click Allow. You only need to do this once.</p><a class="button primary admin-only" href="/api/freeagent/connect">Connect FreeAgent</a>'}
+    </div>
+    <h2>Gmail</h2>
+    <div class="panel">
+      ${gmMessage ? `<div class="warn">${gmMessage === 'connected' ? 'Gmail is connected. Emails from the last 30 days are being read now; this takes a few minutes.' : 'Gmail: ' + esc(gmMessage)}</div><br>` : ''}
+      ${!gm.configured ? `<p class="muted">Not set up yet. The app can't see: <strong>${esc((gm.missing || []).join(', '))}</strong>.
+            Create them in Google Cloud (see the README), then add them in Cloudflare under Workers &amp; Pages → beyondhub-quotes → Settings → Variables and Secrets, as type Secret.</p>`
+        : gm.connected ? `<p>Connected to <strong>${esc(gm.account_email)}</strong> by ${esc(gm.connected_by)} on ${esc(formatDate(gm.connected_at))}.
+            ${gm.last_sync_at ? `Last checked ${esc(ukDateTime(gm.last_sync_at))}.` : ''}</p>
+            ${gm.last_error ? `<div class="warn">${esc(gm.last_error)}</div><br>` : ''}
+            <p class="muted">New mail is read every five minutes. Only emails with clients and new enquiries are kept (the sender, subject and Gmail's
+              one-line preview); internal mail, newsletters and notifications are skipped.</p>
+            <button id="gm-disconnect" class="danger admin-only">Disconnect Gmail</button>`
+        : `<p class="muted">Click Connect, choose the inbox that receives hello@ and click Allow. You only need to do this once.</p>
+            <a class="button primary admin-only" href="/api/gmail/connect">Connect Gmail</a>`}
+    </div>
+    <h2>Reminders</h2>
+    <div class="panel">
+      <div class="grid">
+        <label>Remind me when a client has waited (hours)<input id="rem-hours" type="number" min="1" max="336" step="1" value="${esc(rem.reply_hours)}"></label>
+        <label>Morning summary email at<select id="rem-digest">${hourOptions(rem.digest_hour)}</select></label>
+        <label>No notifications from<select id="rem-quiet-start">${hourOptions(rem.quiet_start_hour)}</select></label>
+        <label>…until<select id="rem-quiet-end">${hourOptions(rem.quiet_end_hour)}</select></label>
+      </div><br>
+      <label>Send reminders to (staff emails, separated by commas)<input id="rem-to" value="${esc(rem.reminder_recipients)}"></label><br>
+      <label style="flex-direction:row;align-items:center;gap:8px"><input id="rem-weekends" type="checkbox" style="width:auto" ${rem.reply_count_weekends ? 'checked' : ''}> Count weekends in the waiting time</label>
+      <label style="flex-direction:row;align-items:center;gap:8px"><input id="rem-labels" type="checkbox" style="width:auto" ${rem.gmail_labels ? 'checked' : ''}> Label client emails in Gmail with their pipeline stage (under "Beyond Hub")</label><br>
+      <p class="muted">The morning summary lists emails waiting for a reply, overdue and upcoming payments, unsigned agreements and events this week without a prep sheet.
+        It's sent from the connected Gmail, and only on days with something to report. Times are UK time.</p>
+      <button id="rem-save" class="primary admin-only">Save reminders</button>
+      <h2>Notifications on this device</h2>
+      <p class="muted" id="push-state">Checking…</p>
+      <div class="row"><button id="push-on" class="primary" hidden>Turn on notifications</button>
+        <button id="push-test" hidden>Send a test</button><button id="push-off" hidden>Turn off on this device</button></div>
     </div>`;
+  const gmDisconnect = document.getElementById('gm-disconnect');
+  if (gmDisconnect) gmDisconnect.addEventListener('click', async () => {
+    if (!confirm('Disconnect Gmail? Emails already read stay in the hub. You can reconnect any time.')) return;
+    await api('/api/gmail/disconnect', { method: 'POST' });
+    location.hash = '#/settings';
+    route();
+  });
+  document.getElementById('rem-save').addEventListener('click', async () => {
+    const v = (id) => document.getElementById(id);
+    try {
+      await api('/api/reminders', { method: 'PUT', json: {
+        reply_hours: Number(v('rem-hours').value), digest_hour: Number(v('rem-digest').value),
+        quiet_start_hour: Number(v('rem-quiet-start').value), quiet_end_hour: Number(v('rem-quiet-end').value),
+        reminder_recipients: v('rem-to').value, reply_count_weekends: v('rem-weekends').checked, gmail_labels: v('rem-labels').checked,
+      } });
+      toast('Reminders saved');
+    } catch (err) { toast(err.message, true); }
+  });
+  mePromise.then((me) => {
+    const listed = String(rem.reminder_recipients || '').toLowerCase().split(/[\s,;]+/).includes(String(me.email || '').toLowerCase());
+    if (!listed) document.getElementById('push-state').insertAdjacentHTML('afterend',
+      `<p class="muted">Your address isn't in "Send reminders to" above, so you won't get reminder notifications until it's added.</p>`);
+  });
+  setUpPushButtons(rem.devices || []);
   const numFields = ['num-prefix', 'num-next', 'num-width'].map((n) => document.getElementById(n));
   const preview = () => {
     const [prefix, next, width] = numFields.map((f) => f.value);
@@ -1603,4 +1807,70 @@ async function renderNewInvoice() {
     }
   });
   draw();
+}
+
+// ---------- notifications on this device ----------
+
+function urlBase64ToBytes(value) {
+  const base64 = (value + '='.repeat((4 - (value.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(base64), (ch) => ch.charCodeAt(0));
+}
+
+async function setUpPushButtons(myDevices) {
+  const state = document.getElementById('push-state');
+  const on = document.getElementById('push-on');
+  const off = document.getElementById('push-off');
+  const test = document.getElementById('push-test');
+  const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    state.textContent = isIos && !standalone
+      ? 'On iPhone, first add the hub to your Home Screen: tap Share, then "Add to Home Screen". Open it from there and come back to this page.'
+      : "This browser can't show notifications. Try Chrome, Edge, Firefox or Safari.";
+    return;
+  }
+  const reg = await navigator.serviceWorker.register('/sw.js');
+  await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  const show = () => {
+    const active = sub && myDevices.includes(sub.endpoint);
+    if (Notification.permission === 'denied') {
+      state.textContent = "Notifications are blocked for this site. Allow them in your browser or phone's settings, then reload.";
+    } else {
+      state.textContent = active
+        ? 'Notifications are on for this device. You’ll hear about new client emails and anyone waiting for a reply.'
+        : 'Get a notification on this device when a client emails or has been waiting for a reply.';
+    }
+    on.hidden = Boolean(active) || Notification.permission === 'denied';
+    off.hidden = !active;
+    test.hidden = !active;
+  };
+  show();
+  on.addEventListener('click', async () => {
+    on.disabled = true;
+    try {
+      if ((await Notification.requestPermission()) !== 'granted') { show(); return; }
+      const { key } = await api('/api/push/key');
+      sub = sub || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToBytes(key) });
+      await api('/api/push/subscribe', { method: 'POST', json: sub.toJSON() });
+      myDevices.push(sub.endpoint);
+      toast('Notifications are on');
+      show();
+    } catch (err) {
+      toast(err.message, true);
+    } finally { on.disabled = false; }
+  });
+  off.addEventListener('click', async () => {
+    try {
+      await api('/api/push/unsubscribe', { method: 'POST', json: { endpoint: sub.endpoint } });
+      await sub.unsubscribe();
+      myDevices.splice(myDevices.indexOf(sub.endpoint), 1);
+      sub = null;
+      toast('Notifications are off on this device');
+      show();
+    } catch (err) { toast(err.message, true); }
+  });
+  test.addEventListener('click', async () => {
+    try { await api('/api/push/test', { method: 'POST', json: { endpoint: sub.endpoint } }); toast('Test sent'); } catch (err) { toast(err.message, true); }
+  });
 }

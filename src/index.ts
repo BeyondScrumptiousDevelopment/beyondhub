@@ -11,6 +11,10 @@ import {
 } from './db';
 import { sanitiseLineItems } from './pricing';
 import * as freeagent from './freeagent';
+import * as gmail from './gmail';
+import { PIPELINE_SQL, STAGES, stageOf, ukToday, type PipelineQuote } from './pipeline';
+import { getReminderSettings, recipients, runScheduled, waitedFor, waitingThreads } from './reminders';
+import { sendToSubscriptions, validateSubscription, vapidKeys } from './webpush';
 import { agreementToJson, createAgreement, findByToken, renewLink, type AgreementContent, type AgreementRow } from './agreements';
 import { messagePage, signPage, signedPage } from './signpage';
 import { emptyPrep, extractPrep, sanitisePrep, type PrepData } from './prep';
@@ -38,7 +42,10 @@ app.use('*', async (c, next) => {
 
 // The logo shown on the Cloudflare login page has to load before anyone signs in, so these
 // files, and only these, are served without the sign-in check.
-const PUBLIC_FILES = new Set(['/brand/wordmark-navy.png']);
+// The app icons and manifest are public too, so a phone can add the hub to its home screen.
+const PUBLIC_FILES = new Set([
+  '/brand/wordmark-navy.png', '/brand/icon-180.png', '/brand/icon-192.png', '/brand/icon-512.png', '/brand/manifest.webmanifest',
+]);
 app.get('/brand/*', async (c) => {
   const path = new URL(c.req.url).pathname;
   if (!PUBLIC_FILES.has(path)) return c.text('Not found', 404);
@@ -240,7 +247,8 @@ app.get('/api/dashboard', async (c) => {
          SUM(status = 'accepted' AND event_date BETWEEN date('now') AND date('now', '+30 days')) AS events_next_30_days,
          (SELECT COUNT(*) FROM invoices WHERE status IN ('issued', 'part_paid')) AS unpaid_invoices,
          (SELECT COALESCE(SUM(amount_due_pence - paid_pence), 0) FROM invoices WHERE status IN ('issued', 'part_paid')) AS unpaid_value,
-         (SELECT COUNT(*) FROM invoices i WHERE i.status IN ('issued', 'part_paid') AND ${NEXT_DUE_SQL} < date('now')) AS overdue_invoices
+         (SELECT COUNT(*) FROM invoices i WHERE i.status IN ('issued', 'part_paid') AND ${NEXT_DUE_SQL} < date('now')) AS overdue_invoices,
+         (SELECT COUNT(*) FROM integrations WHERE id = 'google' AND refresh_token IS NOT NULL) AS gmail_connected
        FROM quotes`,
     ),
     db.prepare(
@@ -261,8 +269,11 @@ app.get('/api/dashboard', async (c) => {
        ORDER BY final_payment_due LIMIT 6`,
     ),
   ]);
+  const waiting = await waitingThreads(c.env);
   return c.json({
-    counts: counts.results[0],
+    counts: { ...(counts.results[0] as Record<string, unknown>), emails_waiting: waiting.length, emails_overdue: waiting.filter((t) => t.overdue).length },
+    waiting_emails: waiting.filter((t) => t.overdue).sort((a, b) => b.hours - a.hours).slice(0, 4)
+      .map((t) => ({ id: t.id, client_name: t.client_name || t.client_email, subject: t.subject, quote_id: t.quote_id, waited: waitedFor(t.hours) })),
     upcoming: upcoming.results,
     attention: attention.results,
     failed: failed.results,
@@ -919,6 +930,172 @@ app.post('/api/quotes/:id/freeagent', async (c) => {
   }
 });
 
+
+// --- Gmail -----------------------------------------------------------------------
+
+const gmailCallback = (c: { req: { url: string } }) => `${new URL(c.req.url).origin}/api/gmail/callback`;
+
+app.get('/api/gmail/status', async (c) => c.json(await gmail.connectionStatus(c.env)));
+
+app.get('/api/gmail/connect', requireAdmin, async (c) => {
+  if (!gmail.isConfigured(c.env)) return c.text('Add the Google client ID and secret first (see README).', 400);
+  return c.redirect(await gmail.authoriseUrl(c.env, gmailCallback(c)));
+});
+
+app.get('/api/gmail/callback', requireAdmin, async (c) => {
+  const code = c.req.query('code');
+  const error = c.req.query('error');
+  if (error || !code) return c.redirect(`/#/settings?gmail=${encodeURIComponent(error || 'cancelled')}`);
+  try {
+    await gmail.completeConnection(c.env, code, str(c.req.query('state'), 100), gmailCallback(c), c.get('userEmail'));
+    return c.redirect('/#/settings?gmail=connected');
+  } catch (err) {
+    console.error('Gmail connection failed', err);
+    return c.redirect(`/#/settings?gmail=${encodeURIComponent(publicMessage(err))}`);
+  }
+});
+
+app.post('/api/gmail/disconnect', requireAdmin, async (c) => {
+  await gmail.disconnect(c.env);
+  return c.json({ ok: true });
+});
+
+/** "Check now": reads new mail straight away instead of waiting for the next five-minute run. */
+app.post('/api/gmail/sync', async (c) => {
+  const result = await gmail.sync(c.env);
+  if (!result) throw new UserError('Gmail is not connected. Connect it under Settings first.', 409);
+  return c.json(result);
+});
+
+const threadId = (v: string) => {
+  if (!/^[0-9a-f]{6,32}$/i.test(v)) throw new UserError('Not found', 404);
+  return v;
+};
+
+app.get('/api/emails', async (c) => {
+  const s = await getReminderSettings(c.env.DB);
+  const waiting = await waitingThreads(c.env, s);
+  const { results: recent } = await c.env.DB.prepare(
+    `SELECT t.id, t.client_email, t.client_name, t.subject, t.last_snippet, t.last_message_at, t.last_direction, t.quote_id,
+       t.no_reply_needed_at, q.reference AS quote_reference
+     FROM email_threads t LEFT JOIN quotes q ON q.id = t.quote_id ORDER BY t.last_message_at DESC LIMIT 100`,
+  ).all();
+  return c.json({
+    account: await gmail.accountEmail(c.env),
+    reply_hours: s.reply_hours,
+    waiting: waiting.sort((a, b) => b.hours - a.hours).map((t) => ({ ...t, waited: waitedFor(t.hours) })),
+    recent,
+  });
+});
+
+app.get('/api/quotes/:id/emails', async (c) => {
+  const id = idParam(c.req.param('id'));
+  const { results: threads } = await c.env.DB.prepare(
+    `SELECT id, subject, last_direction, last_message_at, no_reply_needed_at FROM email_threads WHERE quote_id = ? ORDER BY last_message_at DESC`,
+  ).bind(id).all<{ id: string }>();
+  const { results: messages } = await c.env.DB.prepare(
+    `SELECT m.id, m.thread_id, m.direction, m.from_addr, m.from_name, m.to_addrs, m.subject, m.snippet, m.sent_at
+     FROM email_messages m JOIN email_threads t ON t.id = m.thread_id WHERE t.quote_id = ? ORDER BY m.sent_at DESC LIMIT 200`,
+  ).bind(id).all();
+  return c.json({ account: await gmail.accountEmail(c.env), threads, messages });
+});
+
+app.post('/api/email-threads/:id/no-reply', async (c) => {
+  const id = threadId(c.req.param('id'));
+  const b = await c.req.json<{ value?: boolean }>();
+  await c.env.DB.prepare(`UPDATE email_threads SET no_reply_needed_at = ${b.value === false ? 'NULL' : "datetime('now')"} WHERE id = ?`)
+    .bind(id)
+    .run();
+  return c.json({ ok: true });
+});
+
+// --- Pipeline ------------------------------------------------------------------------
+
+app.get('/api/pipeline', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT p.*, (SELECT COUNT(*) FROM email_threads t WHERE t.quote_id = p.id AND t.last_direction = 'in' AND t.no_reply_needed_at IS NULL) AS emails_waiting
+     FROM (${PIPELINE_SQL}) p
+     WHERE p.status <> 'declined' AND (p.event_date = '' OR p.event_date IS NULL OR p.event_date >= date('now', '-45 days'))
+       AND (p.status <> 'draft' OR p.updated_at >= datetime('now', '-90 days'))
+     ORDER BY CASE WHEN p.event_date = '' OR p.event_date IS NULL THEN 1 ELSE 0 END, p.event_date, p.id DESC`,
+  ).all<PipelineQuote & { emails_waiting: number }>();
+  const today = ukToday();
+  const stages = STAGES.filter((s) => s !== 'Declined').map((stage) => ({ stage, quotes: [] as unknown[] }));
+  for (const q of results) {
+    const stage = stageOf(q, today);
+    stages.find((s) => s.stage === stage)?.quotes.push({ ...q, stage });
+  }
+  return c.json({ stages });
+});
+
+// --- Reminders and notifications ------------------------------------------------------------
+
+app.get('/api/reminders', async (c) => {
+  const s = await getReminderSettings(c.env.DB);
+  const { results: devices } = await c.env.DB.prepare('SELECT endpoint FROM push_subscriptions WHERE lower(user_email) = ?')
+    .bind(c.get('userEmail').toLowerCase())
+    .all<{ endpoint: string }>();
+  return c.json({ ...s, devices: devices.map((d) => d.endpoint) });
+});
+
+app.put('/api/reminders', requireAdmin, async (c) => {
+  const b = await c.req.json<Record<string, unknown>>();
+  const hour = (v: unknown, fallback: number) => Math.min(23, Math.max(0, Math.round(num(v, fallback))));
+  const list = recipients({ reminder_recipients: str(b.reminder_recipients, 1000) } as never, c.env.ALLOWED_DOMAIN);
+  if (str(b.reminder_recipients, 1000).trim() && !list.length) {
+    throw new UserError(`Reminders can only go to @${c.env.ALLOWED_DOMAIN} addresses.`);
+  }
+  await c.env.DB.prepare(
+    `UPDATE settings SET reply_hours = ?, reply_count_weekends = ?, digest_hour = ?, quiet_start_hour = ?, quiet_end_hour = ?,
+       reminder_recipients = ?, gmail_labels = ?, updated_at = datetime('now') WHERE id = 1`,
+  )
+    .bind(
+      Math.min(24 * 14, Math.max(1, Math.round(num(b.reply_hours, 24)))),
+      b.reply_count_weekends === false ? 0 : 1,
+      hour(b.digest_hour, 8), hour(b.quiet_start_hour, 22), hour(b.quiet_end_hour, 7),
+      list.join(', '),
+      b.gmail_labels === false ? 0 : 1,
+    )
+    .run();
+  return c.json({ ok: true });
+});
+
+app.get('/api/push/key', async (c) => c.json({ key: (await vapidKeys(c.env)).publicKey }));
+
+app.post('/api/push/subscribe', async (c) => {
+  const sub = validateSubscription(await c.req.json<Record<string, unknown>>());
+  const count = await c.env.DB.prepare('SELECT COUNT(*) AS n FROM push_subscriptions WHERE lower(user_email) = ?')
+    .bind(c.get('userEmail').toLowerCase())
+    .first<{ n: number }>();
+  if ((count?.n ?? 0) >= 10) throw new UserError('Notifications are already on for 10 devices. Turn them off on an old one first.');
+  await c.env.DB.prepare(
+    `INSERT INTO push_subscriptions (user_email, endpoint, p256dh, auth) VALUES (?, ?, ?, ?)
+     ON CONFLICT (endpoint) DO UPDATE SET user_email = excluded.user_email, p256dh = excluded.p256dh, auth = excluded.auth`,
+  )
+    .bind(c.get('userEmail'), sub.endpoint, sub.p256dh, sub.auth)
+    .run();
+  return c.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', async (c) => {
+  const b = await c.req.json<{ endpoint?: string }>();
+  await c.env.DB.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND lower(user_email) = ?')
+    .bind(str(b.endpoint, 1000), c.get('userEmail').toLowerCase())
+    .run();
+  return c.json({ ok: true });
+});
+
+app.post('/api/push/test', async (c) => {
+  const b = await c.req.json<{ endpoint?: string }>();
+  const { results } = await c.env.DB.prepare('SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE endpoint = ? AND lower(user_email) = ?')
+    .bind(str(b.endpoint, 1000), c.get('userEmail').toLowerCase())
+    .all<{ id: number; endpoint: string; p256dh: string; auth: string }>();
+  if (!results.length) throw new UserError('Notifications are not on for this device yet.');
+  const sent = await sendToSubscriptions(c.env, results, { title: 'Beyond Hub', body: 'Notifications are working on this device.', url: '#/home', tag: 'test' });
+  if (!sent) throw new UserError("The notification service didn't accept it. Turn notifications off and on again.", 502);
+  return c.json({ ok: true });
+});
+
 app.all('/api/*', (c) => c.json({ error: 'Not found' }, 404));
 
 // Everything else is the web app itself, served only after the sign-in check above.
@@ -968,5 +1145,10 @@ export default {
     const enquiryId = await saveEnquiry(env, 'email', sender, parsed.subject, parsed.text);
     // Drafting can take a minute; the enquiry is already saved, and a failure shows in the inbox with a retry button.
     ctx.waitUntil(processEnquiry(env, enquiryId, sender).catch((err) => console.error('Draft failed', err)));
+  },
+
+  /** Every five minutes: read new Gmail, send notifications and the morning summary. */
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext) {
+    ctx.waitUntil(runScheduled(env).catch((err) => console.error('Scheduled run failed', err)));
   },
 } satisfies ExportedHandler<Env>;
