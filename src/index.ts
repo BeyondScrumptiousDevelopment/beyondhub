@@ -577,6 +577,7 @@ app.post('/api/quotes/:id/invoices', async (c) => {
     deposit_paid_pence: Math.min(100_000_000, Math.max(0, Math.round(num(b.deposit_paid_pence)))),
     deposit_paid_on: isoDate(b.deposit_paid_on),
     deposit_due_on: isoDate(b.deposit_due_on),
+    show_notes: b.show_notes === true,
   }, c.get('userEmail'), freeAgentNext);
   return c.json({ ...created, warning }, 201);
 });
@@ -633,7 +634,7 @@ app.post('/api/invoices/manual', async (c) => {
     }
   }
   try {
-    const created = await createInvoice(c.env.DB, quote!, { kind: 'full', issued_on: issuedOn, due_on: dueOn }, by, freeAgentNext);
+    const created = await createInvoice(c.env.DB, quote!, { kind: 'full', issued_on: issuedOn, due_on: dueOn, show_notes: b.show_notes === true }, by, freeAgentNext);
     return c.json({ ...created, quote_id: quoteId, warning }, 201);
   } catch (err) {
     // Don't leave a stray record behind if the invoice couldn't be issued.
@@ -682,6 +683,19 @@ app.post('/api/invoice-numbering/match-freeagent', requireAdmin, async (c) => {
 });
 
 // Payments: an invoice can be paid in parts (e.g. the deposit, then the balance).
+/** Show or hide the quote's notes on the invoice (the notes themselves are frozen when it's issued). */
+app.post('/api/invoices/:id/show-notes', async (c) => {
+  const id = idParam(c.req.param('id'));
+  const b = await c.req.json<{ value?: boolean }>();
+  const res = await c.env.DB.prepare(
+    "UPDATE invoices SET show_notes = ?, updated_by = ?, updated_at = datetime('now') WHERE id = ? AND status <> 'void'",
+  )
+    .bind(b.value === true ? 1 : 0, c.get('userEmail'), id)
+    .run();
+  if (!res.meta.changes) throw new UserError('Not found', 404);
+  return c.json({ ok: true });
+});
+
 app.post('/api/invoices/:id/payments', async (c) => {
   const id = idParam(c.req.param('id'));
   const inv = await c.env.DB.prepare('SELECT status, amount_due_pence, paid_pence FROM invoices WHERE id = ?').bind(id)

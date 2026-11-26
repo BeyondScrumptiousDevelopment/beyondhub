@@ -800,6 +800,8 @@ async function renderQuote(id) {
         <label class="inv-balance">Deposit paid £<input id="inv-dep" type="number" step="0.01" min="0"></label>
         <label class="inv-balance">Deposit paid on<input id="inv-dep-on" type="date"></label>
       </div>
+      <label style="flex-direction:row;align-items:center;gap:8px;margin-top:10px"><input id="inv-notes" type="checkbox" style="width:auto"
+        ${String((document.querySelector('[data-field="client_notes"]') || {}).value || '').trim() ? 'checked' : ''}> Show the quote's notes for the client on the invoice</label>
       <p class="muted" id="inv-summary"></p>
       <button id="inv-create" class="primary">Issue invoice</button>`;
     const kindEl = document.getElementById('inv-kind');
@@ -842,6 +844,7 @@ async function renderQuote(id) {
         const res = await api(`/api/quotes/${id}/invoices`, { method: 'POST', json: {
           kind: kindEl.value, issued_on: document.getElementById('inv-issued').value, due_on: dueEl.value,
           deposit_paid_pence: toPence(depEl.value), deposit_paid_on: depOnEl.value, deposit_due_on: depDueEl.value,
+          show_notes: document.getElementById('inv-notes').checked,
         } });
         if (res.warning) toast(res.warning, true); else toast(`Invoice ${res.number} issued`);
         location.hash = `#/invoice/${res.id}`;
@@ -1193,6 +1196,11 @@ async function renderInvoice(invoiceId) {
           <div class="muted">of ${money(inv.amount_due_pence)}${inv.kind === 'balance' ? ` (total ${money(inv.total_pence)} less ${money(inv.deposit_paid_pence)} deposit)` : ''}</div></div>
       </div>
       ${schedule}
+      ${String(s.client_notes || '').trim() ? `
+        <h2>Notes</h2>
+        <p style="white-space:pre-wrap;margin-top:0">${esc(s.client_notes)}</p>
+        <label style="flex-direction:row;align-items:center;gap:8px"><input id="inv-show-notes" type="checkbox" style="width:auto"
+          ${inv.show_notes ? 'checked' : ''} ${inv.status === 'void' ? 'disabled' : ''}> Show these notes on the invoice PDF</label>` : ''}
     </div>
     ${inv.status === 'void' ? '<div class="warn">This invoice is void. Its number won’t be reused.</div>' : `
     <div class="panel">
@@ -1215,6 +1223,13 @@ async function renderInvoice(invoiceId) {
     </div>`}`;
 
   document.getElementById('inv-pdf').addEventListener('click', (e) => downloadInvoice(invoiceId, e.target));
+  const showNotes = document.getElementById('inv-show-notes');
+  if (showNotes) showNotes.addEventListener('change', async () => {
+    try {
+      await api(`/api/invoices/${invoiceId}/show-notes`, { method: 'POST', json: { value: showNotes.checked } });
+      toast(showNotes.checked ? 'Notes will show on the invoice' : 'Notes hidden from the invoice');
+    } catch (err) { toast(err.message, true); showNotes.checked = !showNotes.checked; }
+  });
   const add = document.getElementById('pay-add');
   if (add) add.addEventListener('click', async () => {
     add.disabled = true;
@@ -1734,7 +1749,8 @@ async function renderNewInvoice() {
         </div>
         <div class="totals" id="m-totals"></div>
       </div>
-      <label>Notes (optional, kept with the invoice)<textarea id="m-notes" rows="2" style="min-height:0"></textarea></label><br>
+      <label>Notes for the client (optional)<textarea id="m-notes" rows="2" style="min-height:0"></textarea></label>
+      <label style="flex-direction:row;align-items:center;gap:8px;margin-top:6px"><input id="m-show-notes" type="checkbox" style="width:auto" checked> Show these notes on the invoice</label><br>
       <button id="m-issue" class="primary">Issue invoice</button>
     </div>`;
 
@@ -1796,7 +1812,7 @@ async function renderNewInvoice() {
         client_name: v('m-client_name'), client_email: v('m-client_email'), client_phone: v('m-client_phone'),
         client_address: v('m-client_address'), event_type: v('m-event_type'), event_date: v('m-event_date'), venue: v('m-venue'),
         line_items: items, discount_pence: toPence(v('m-discount')), issued_on: v('m-issued'), due_on: v('m-due'),
-        client_notes: v('m-notes'),
+        client_notes: v('m-notes'), show_notes: document.getElementById('m-show-notes').checked,
       } });
       unsavedChanges = false;
       if (res.warning) toast(res.warning, true); else toast(`Invoice ${res.number} issued`);

@@ -53,6 +53,7 @@ export interface InvoiceRow {
   deposit_pence: number;
   deposit_due_on: string;
   paid_pence: number;
+  show_notes: number;
 }
 
 export function snapshotQuote(q: QuoteRow): InvoiceSnapshot {
@@ -141,6 +142,8 @@ export interface NewInvoice {
   deposit_paid_on?: string;
   /** Scheduled invoices only: when the deposit part is due (due_on is the final payment). */
   deposit_due_on?: string;
+  /** Print the quote's notes for the client on the invoice. */
+  show_notes?: boolean;
 }
 
 /** Works out what a balance invoice should deduct: a paid deposit invoice for the same quote, if there is one. */
@@ -218,12 +221,13 @@ export async function createInvoice(
       const row = await db
         .prepare(
           `INSERT INTO invoices (number, quote_id, kind, issued_on, due_on, total_pence, deposit_paid_pence, deposit_paid_on,
-             amount_due_pence, deposit_pence, deposit_due_on, snapshot, created_by, updated_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+             amount_due_pence, deposit_pence, deposit_due_on, snapshot, created_by, updated_by, show_notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         )
         .bind(
           number, quote.id, input.kind, input.issued_on, input.due_on, snapshot.total_pence, depositPaid, depositPaidOn,
           amountDue, depositPart, depositDueOn, JSON.stringify(snapshot), by, by,
+          input.show_notes && snapshot.client_notes.trim() ? 1 : 0,
         )
         .first<{ id: number }>();
       await setNumbering(db, { ...seq, next: seq.next + 1 });

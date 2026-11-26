@@ -388,6 +388,7 @@ export async function sendInvoice(
     s.event_date && `Date: ${s.event_date}`,
     s.venue && `Venue: ${s.venue}`,
     `Quote: ${s.quote_reference}`,
+    inv.show_notes && s.client_notes.trim() && `\nNotes: ${s.client_notes.trim()}`,
   ].filter(Boolean).join('\n');
 
   const { invoice } = await fetchJson<{ invoice: { url: string } }>(env, token, 'POST', '/invoices', {

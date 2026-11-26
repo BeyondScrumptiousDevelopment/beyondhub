@@ -248,32 +248,39 @@ async function drawBrandedDocument(d, settings) {
   // ---- Payment box and Good to know
   const goodLines = d.goodToKnow.map((g) => doc.setFont('DMSans', 'normal').setFontSize(8.2).splitTextToSize(docText(g), R - 113));
   const goodHeight = 10 + goodLines.reduce((h, lines) => h + lines.length * 4.2 + 1.2, 0);
-  const box = d.payment || d.notes;
+  // Left column: the payment box and/or a notes box (an invoice can have both, one under the other).
+  const boxWidth = 101.6 - L;
   const boxRows = d.payment ? d.payment.rows.length : 0;
-  const notesLines = d.notes ? doc.setFont('DMSans', 'normal').setFontSize(8.4).splitTextToSize(docText(d.notes.text), 101.6 - L - 8) : [];
-  const boxHeight = d.payment ? 16 + boxRows * 8.2 : d.notes ? 14 + notesLines.length * 4.4 : 0;
+  const notesLines = d.notes ? doc.setFont('DMSans', 'normal').setFontSize(8.4).splitTextToSize(docText(d.notes.text), boxWidth - 8) : [];
+  const paymentHeight = d.payment ? 16 + boxRows * 8.2 : 0;
+  const notesHeight = d.notes ? 14 + notesLines.length * 4.4 : 0;
+  const gap = d.payment && d.notes ? 5 : 0;
   let by = Math.max(y, 182);
-  if (by + Math.max(boxHeight, goodHeight) > 279) { doc.addPage(); header(); by = 44; }
+  if (by + Math.max(paymentHeight + gap + notesHeight, goodHeight) > 279) { doc.addPage(); header(); by = 44; }
 
-  if (box) {
+  const boxFrame = (top, height, title) => {
     doc.setFillColor(...DOC.mist);
     doc.setDrawColor(...DOC.tint);
     doc.setLineWidth(0.25);
-    doc.rect(L, by, 101.6 - L, boxHeight, 'FD');
+    doc.rect(L, top, boxWidth, height, 'FD');
     setFont(doc, 'Playfair', 11, DOC.navy);
-    spaced(doc, (d.payment || d.notes).title.toUpperCase(), L + 4.4, by + 7, { space: 0.35 });
-    if (d.payment) {
-      d.payment.rows.forEach(([k, v], i) => {
-        const ry = by + 16 + i * 8.2;
-        label(doc, k, L + 4.4, ry);
-        setFont(doc, 'DMSans', 8.8, DOC.navy);
-        doc.text(docText(v), L + 36.7, ry);
-        rule(doc, L + 4.4, ry + 4.3, 97.4);
-      });
-    } else {
-      setFont(doc, 'DMSans', 8.4, DOC.slate);
-      notesLines.forEach((line, i) => doc.text(line, L + 4.4, by + 15 + i * 4.4));
-    }
+    spaced(doc, title.toUpperCase(), L + 4.4, top + 7, { space: 0.35 });
+  };
+  if (d.payment) {
+    boxFrame(by, paymentHeight, d.payment.title);
+    d.payment.rows.forEach(([k, v], i) => {
+      const ry = by + 16 + i * 8.2;
+      label(doc, k, L + 4.4, ry);
+      setFont(doc, 'DMSans', 8.8, DOC.navy);
+      doc.text(docText(v), L + 36.7, ry);
+      rule(doc, L + 4.4, ry + 4.3, 97.4);
+    });
+  }
+  if (d.notes) {
+    const ny = by + paymentHeight + gap;
+    boxFrame(ny, notesHeight, d.notes.title);
+    setFont(doc, 'DMSans', 8.4, DOC.slate);
+    notesLines.forEach((line, i) => doc.text(line, L + 4.4, ny + 15 + i * 4.4));
   }
 
   setFont(doc, 'Playfair', 11, DOC.navy);
@@ -432,7 +439,7 @@ async function downloadInvoiceDocument(inv, settings) {
         ['Reference', inv.number],
       ],
     },
-    notes: null,
+    notes: inv.show_notes && String(s.client_notes || '').trim() ? { title: 'Notes', text: s.client_notes } : null,
     goodToKnow,
     fileName: `${settings.business_name} Invoice ${inv.number}${s.client_name ? ' - ' + s.client_name : ''}`,
   }, settings);
