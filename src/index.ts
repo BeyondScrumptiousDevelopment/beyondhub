@@ -236,7 +236,7 @@ app.get('/api/me', (c) =>
 
 app.get('/api/dashboard', async (c) => {
   const db = c.env.DB;
-  const [counts, upcoming, attention, failed, payments] = await db.batch([
+  const [counts, upcoming, attention, failed, payments, leads] = await db.batch([
     db.prepare(
       `SELECT
          SUM(status = 'draft' AND line_items LIKE '%"needs_review":true%') AS needs_checking,
@@ -268,6 +268,10 @@ app.get('/api/dashboard', async (c) => {
        WHERE status = 'accepted' AND final_payment_due BETWEEN date('now') AND date('now', '+14 days')
        ORDER BY final_payment_due LIMIT 6`,
     ),
+    db.prepare(
+      `SELECT id, name, channel, event_type, event_date FROM leads WHERE status = 'open'
+       ORDER BY event_date = '', event_date, id LIMIT 4`,
+    ),
   ]);
   const waiting = await waitingThreads(c.env);
   return c.json({
@@ -278,6 +282,7 @@ app.get('/api/dashboard', async (c) => {
     attention: attention.results,
     failed: failed.results,
     payments_due: payments.results,
+    to_quote: leads.results,
   });
 });
 
@@ -1021,6 +1026,129 @@ app.post('/api/email-threads/:id/no-reply', async (c) => {
     .bind(id)
     .run();
   return c.json({ ok: true });
+});
+
+// --- People to quote (added by hand on the Pipeline page) -----------------------------------
+
+const LEAD_CHANNELS = ['WhatsApp', 'Instagram', 'Facebook', 'Email', 'Phone', 'Website', 'In person', 'Other'];
+const LEAD_COLUMNS = 'id, name, channel, contact, link, event_type, event_date, notes, status, quote_id, created_by, created_at';
+
+interface LeadRow {
+  id: number; name: string; channel: string; contact: string; link: string; event_type: string; event_date: string;
+  notes: string; status: string; quote_id: number | null;
+}
+
+function leadFields(b: Record<string, unknown>) {
+  const name = str(b.name, 200).trim();
+  if (!name) throw new UserError("Enter the person's name.");
+  const channel = str(b.channel, 30);
+  const link = str(b.link, 1000).trim();
+  if (link && !/^https:\/\/[^\s<>"]+$/i.test(link)) throw new UserError('The conversation link must start with https://');
+  return [
+    name, LEAD_CHANNELS.includes(channel) ? channel : '', str(b.contact, 200).trim(), link,
+    str(b.event_type, 200).trim(), isoDate(b.event_date), str(b.notes, 5000).trim(),
+  ] as const;
+}
+
+async function getLead(env: Env, id: number): Promise<LeadRow> {
+  const lead = await env.DB.prepare(`SELECT ${LEAD_COLUMNS} FROM leads WHERE id = ?`).bind(id).first<LeadRow>();
+  if (!lead) throw new UserError('Not found', 404);
+  return lead;
+}
+
+/** What the quote's internal notes say about where the conversation is. */
+function leadContext(lead: LeadRow): string {
+  return [
+    lead.channel || lead.contact ? `Conversation: ${[lead.channel, lead.contact].filter(Boolean).join(' · ')}` : '',
+    lead.link ? `Link: ${lead.link}` : '',
+    lead.notes ? `Notes: ${lead.notes}` : '',
+  ].filter(Boolean).join('\n');
+}
+
+app.get('/api/leads', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT ${LEAD_COLUMNS} FROM leads WHERE status = 'open' ORDER BY event_date = '', event_date, id`,
+  ).all();
+  return c.json({ leads: results, channels: LEAD_CHANNELS });
+});
+
+app.post('/api/leads', async (c) => {
+  const f = leadFields(await c.req.json<Record<string, unknown>>());
+  const row = await c.env.DB.prepare(
+    `INSERT INTO leads (name, channel, contact, link, event_type, event_date, notes, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+  ).bind(...f, c.get('userEmail')).first<{ id: number }>();
+  return c.json({ id: row!.id }, 201);
+});
+
+app.put('/api/leads/:id', async (c) => {
+  const id = idParam(c.req.param('id'));
+  const f = leadFields(await c.req.json<Record<string, unknown>>());
+  const res = await c.env.DB.prepare(
+    `UPDATE leads SET name = ?, channel = ?, contact = ?, link = ?, event_type = ?, event_date = ?, notes = ?, updated_at = datetime('now')
+     WHERE id = ? AND status = 'open'`,
+  ).bind(...f, id).run();
+  if (!res.meta.changes) throw new UserError('Not found', 404);
+  return c.json({ ok: true });
+});
+
+/** "Not going ahead": takes them off the list (kept in the database). */
+app.post('/api/leads/:id/drop', async (c) => {
+  const id = idParam(c.req.param('id'));
+  await c.env.DB.prepare("UPDATE leads SET status = 'dropped', updated_at = datetime('now') WHERE id = ? AND status = 'open'").bind(id).run();
+  return c.json({ ok: true });
+});
+
+/** Starts a blank quote filled in with what's known about them. */
+app.post('/api/leads/:id/quote', async (c) => {
+  const lead = await getLead(c.env, idParam(c.req.param('id')));
+  if (lead.status !== 'open') throw new UserError('This one has already been quoted.', 409);
+  const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.contact);
+  const isPhone = /^[+\d][\d\s()-]{6,}$/.test(lead.contact);
+  const quoteId = await createQuoteFromDraft(c.env.DB, null, {
+    ...emptyDraft(),
+    client_name: lead.name,
+    client_email: isEmail ? lead.contact : '',
+    client_phone: isPhone ? lead.contact : '',
+    event_type: lead.event_type,
+    event_date: lead.event_date,
+    internal_notes: leadContext(lead),
+  }, c.get('userEmail'));
+  await c.env.DB.prepare("UPDATE leads SET status = 'quoted', quote_id = ?, updated_at = datetime('now') WHERE id = ?").bind(quoteId, lead.id).run();
+  return c.json({ quote_id: quoteId }, 201);
+});
+
+/** Drafts the quote with Claude from their pasted conversation. */
+app.post('/api/leads/:id/draft', draftLimit, async (c) => {
+  const lead = await getLead(c.env, idParam(c.req.param('id')));
+  if (lead.status !== 'open') throw new UserError('This one has already been quoted.', 409);
+  const b = await c.req.json<{ text?: string }>();
+  const text = str(b.text, MAX_TEXT).trim();
+  if (!text) throw new UserError('Paste their conversation first.');
+  await checkDailyDraftCap(c.env);
+  const by = c.get('userEmail');
+  const known = [
+    `Client name: ${lead.name}`,
+    lead.event_type ? `Event: ${lead.event_type}` : '',
+    lead.event_date ? `Event date: ${lead.event_date}` : '',
+    lead.notes ? `Our notes: ${lead.notes}` : '',
+  ].filter(Boolean).join('\n');
+  const enquiryId = await saveEnquiry(c.env, 'paste', by, `${lead.name}${lead.channel ? ` (${lead.channel})` : ''}`, `${known}\n\n${text}`);
+  let quoteId: number;
+  try {
+    quoteId = await processEnquiry(c.env, enquiryId, by);
+  } catch (err) {
+    return c.json({ enquiry_id: enquiryId, error: publicMessage(err) }, 502);
+  }
+  // Keep what was entered by hand where the chat didn't say, and note where the conversation is.
+  await c.env.DB.prepare(
+    `UPDATE quotes SET event_date = CASE WHEN event_date = '' THEN ? ELSE event_date END,
+       event_type = CASE WHEN event_type = '' THEN ? ELSE event_type END,
+       client_name = CASE WHEN client_name = '' THEN ? ELSE client_name END,
+       internal_notes = TRIM(? || CASE WHEN internal_notes = '' THEN '' ELSE char(10) || char(10) || internal_notes END)
+     WHERE id = ?`,
+  ).bind(lead.event_date, lead.event_type, lead.name, leadContext(lead), quoteId).run();
+  await c.env.DB.prepare("UPDATE leads SET status = 'quoted', quote_id = ?, updated_at = datetime('now') WHERE id = ?").bind(quoteId, lead.id).run();
+  return c.json({ quote_id: quoteId }, 201);
 });
 
 // --- Pipeline ------------------------------------------------------------------------

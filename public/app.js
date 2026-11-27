@@ -258,6 +258,12 @@ async function renderHome() {
       </section>
       <section class="panel">
         <h2>Needs your attention</h2>
+        ${(d.to_quote || []).map((l) => `
+          <a class="list-row" href="#/pipeline">
+            <span class="what"><div>${esc(l.name)}${l.event_type ? ' · ' + esc(l.event_type) : ''}</div>
+              <div class="muted">To quote${l.event_date ? ' · event ' + esc(shortDate(l.event_date)) : ''}${l.channel ? ' · on ' + esc(l.channel) : ''}</div></span>
+            <span class="flag ${eventUrgency(l.event_date).level}">${esc(eventUrgency(l.event_date).text)}</span>
+          </a>`).join('')}
         ${(d.waiting_emails || []).map((t) => `
           <a class="list-row" href="${t.quote_id ? `#/quote/${t.quote_id}` : '#/emails'}">
             <span class="what"><div>${esc(t.client_name)}</div>
@@ -280,7 +286,7 @@ async function renderHome() {
             <span class="what"><div>${esc(q.client_name) || 'Unknown client'} · ${esc(q.reference)}</div>
               <div class="muted">${q.status === 'sent' ? 'Sent, waiting for a reply' : 'Draft'}${q.event_date ? ' · ' + esc(shortDate(q.event_date)) : ''}</div></span>
             ${q.needs_checking ? '<span class="flag">Check prices</span>' : `<span class="amount">${money(q.total_pence)}</span>`}
-          </a>`).join('') : (d.failed.length || (d.payments_due || []).length || (d.waiting_emails || []).length ? '' : '<p class="muted">All caught up.</p>')}
+          </a>`).join('') : (d.failed.length || (d.payments_due || []).length || (d.waiting_emails || []).length || (d.to_quote || []).length ? '' : '<p class="muted">All caught up.</p>')}
       </section>
     </div>`;
 
@@ -956,7 +962,10 @@ async function renderQuote(id) {
   renderLines();
   renderInvoices().catch((err) => { document.getElementById('invoice-list').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
   renderAgreementBox().catch((err) => { document.getElementById('agreement-box').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
-  renderEmailTimeline(id, q).catch((err) => { document.getElementById('email-timeline').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
+  renderEmailTimeline(id, q).catch((err) => {
+    const box = document.getElementById('email-timeline');
+    if (box) box.innerHTML = `<div class="warn">${esc(err.message)}</div>`;
+  });
 }
 
 // ---------- emails ----------
@@ -966,8 +975,9 @@ function gmailLink(account, threadIdValue) {
 }
 
 async function renderEmailTimeline(quoteId, q) {
-  const box = document.getElementById('email-timeline');
   const [data, status] = await Promise.all([api(`/api/quotes/${quoteId}/emails`), api('/api/gmail/status')]);
+  const box = document.getElementById('email-timeline');
+  if (!box) return; // left the page while loading
   if (!status.connected) {
     box.innerHTML = '<p class="muted">Connect Gmail under Settings and emails with this client will show here.</p>';
     return;
@@ -1061,29 +1071,163 @@ async function renderEmails() {
 
 // ---------- pipeline ----------
 
+/** How soon an event is, as a short label and how urgent it is to quote. */
+function eventUrgency(eventDate) {
+  const days = eventDate ? daysBetween(isoToday(), eventDate) : null;
+  if (days === null) return { text: 'No date yet', level: 'later' };
+  if (days < 0) return { text: 'Date passed', level: 'urgent' };
+  if (days === 0) return { text: 'Today', level: 'urgent' };
+  if (days === 1) return { text: 'Tomorrow', level: 'urgent' };
+  const text = days < 60 ? `In ${days} days` : `In ${Math.round(days / 7)} weeks`;
+  return { text, level: days <= 14 ? 'urgent' : days <= 30 ? 'soon' : 'later' };
+}
+
 async function renderPipeline() {
-  const data = await api('/api/pipeline');
+  const [data, leadData] = await Promise.all([api('/api/pipeline'), api('/api/leads')]);
+  const leads = leadData.leads;
   const hints = {
     Enquiry: 'Draft quotes', Quoted: 'Sent, waiting for a yes', Accepted: 'Waiting for the deposit', 'Deposit paid': 'Agreement to sign',
     'Agreement signed': 'Prep sheet to do', Prepped: 'Ready for the day', 'Event done': 'Balance still owed', 'Paid in full': 'All done',
   };
+  const urgencyFlag = (date) => {
+    const u = eventUrgency(date);
+    return `<span class="flag ${u.level}">${esc(u.text)}</span>`;
+  };
+  const leadCard = (l) => `
+    <div class="card lead" data-lead="${l.id}">
+      <div class="row" style="gap:6px"><strong>${esc(l.name)}</strong><span class="spacer"></span>${urgencyFlag(l.event_date)}</div>
+      <div class="muted">${[l.event_type, l.event_date ? shortDate(l.event_date) : ''].filter(Boolean).map(esc).join(' · ') || 'Event not known yet'}</div>
+      <div class="muted">${l.channel || l.contact ? `On ${esc([l.channel, l.contact].filter(Boolean).join(' · '))}` : 'Where the conversation is: not noted'}
+        ${l.link ? ` · <a href="${esc(l.link)}" target="_blank" rel="noopener noreferrer">Open conversation</a>` : ''}</div>
+      ${l.notes ? `<div class="lead-notes">${esc(l.notes)}</div>` : ''}
+      <div class="row lead-actions">
+        <button class="primary" data-act="draft">Draft from chat</button>
+        <button data-act="write">Write quote</button>
+        <button data-act="edit">Edit</button>
+        <button data-act="drop" title="Not going ahead">Remove</button>
+      </div>
+      <div class="lead-draft" hidden>
+        <textarea placeholder="Paste their conversation here…"></textarea>
+        <div class="row"><button class="primary" data-act="draft-go">Draft quote</button><button data-act="draft-cancel">Cancel</button>
+          <span class="muted" data-state></span></div>
+      </div>
+    </div>`;
   app.innerHTML = `
-    <div class="row"><h1>Pipeline</h1><span class="spacer"></span><a class="button" href="#/quotes">All quotes</a></div>
-    <div class="board">${data.stages.map((s) => `
+    <div class="row"><h1>Pipeline</h1><span class="spacer"></span>
+      <button id="lead-add" class="primary">Add someone to quote</button><a class="button" href="#/quotes">All quotes</a></div>
+    <div class="panel" id="lead-form" hidden>
+      <h2 style="margin-top:0" id="lead-form-title">Add someone to quote</h2>
+      <div class="grid">
+        <label>Name<input id="lead-name" autocomplete="off"></label>
+        <label>Where's the conversation?<select id="lead-channel"><option value="">Choose…</option>
+          ${leadData.channels.map((ch) => `<option>${esc(ch)}</option>`).join('')}</select></label>
+        <label>Phone, email or @handle<input id="lead-contact" autocomplete="off"></label>
+        <label>Link to the conversation (optional)<input id="lead-link" type="url" placeholder="https://…"></label>
+        <label>Event date<input id="lead-date" type="date"></label>
+        <label>Event<input id="lead-type" placeholder="e.g. Wedding, pancake station"></label>
+      </div><br>
+      <label>Notes (optional)<textarea id="lead-notes" rows="2" style="min-height:0" placeholder="Anything to remember, e.g. 80 guests, wants Biscoff"></textarea></label><br>
+      <div class="row"><button id="lead-save" class="primary">Add</button><button id="lead-cancel">Cancel</button></div>
+    </div>
+    <div class="board">
+      <section class="stage to-quote">
+        <div class="stage-head"><strong>To quote</strong><span class="muted">${leads.length}</span></div>
+        <div class="muted stage-hint">Soonest event first</div>
+        ${leads.length ? leads.map(leadCard).join('') : '<p class="muted stage-empty">Nobody waiting for a quote. Add people here as enquiries come in.</p>'}
+      </section>
+      ${data.stages.map((st) => `
       <section class="stage">
-        <div class="stage-head"><strong>${esc(s.stage)}</strong><span class="muted">${s.quotes.length}</span></div>
-        <div class="muted stage-hint">${esc(hints[s.stage] || '')}</div>
-        ${s.quotes.length ? s.quotes.map((q) => `
+        <div class="stage-head"><strong>${esc(st.stage)}</strong><span class="muted">${st.quotes.length}</span></div>
+        <div class="muted stage-hint">${esc(hints[st.stage] || '')}</div>
+        ${st.quotes.length ? st.quotes.map((q) => `
           <a class="card" href="#/quote/${q.id}">
-            <div><strong>${esc(q.client_name) || 'Unknown client'}</strong></div>
+            <div class="row" style="gap:6px"><strong>${esc(q.client_name) || 'Unknown client'}</strong>
+              ${st.stage === 'Enquiry' ? `<span class="spacer"></span>${urgencyFlag(q.event_date)}` : ''}</div>
             <div class="muted">${[q.event_type, q.event_date ? shortDate(q.event_date) : ''].filter(Boolean).map(esc).join(' · ') || esc(q.reference)}</div>
             <div class="row" style="gap:6px;margin-top:4px"><span>${money(q.total_pence)}</span>
               ${q.paid_pence > 0 && q.paid_pence < q.total_pence ? `<span class="muted">${money(q.paid_pence)} paid</span>` : ''}
               <span class="spacer"></span>${q.emails_waiting ? '<span class="flag">Email waiting</span>' : ''}</div>
           </a>`).join('') : '<p class="muted stage-empty">None</p>'}
       </section>`).join('')}</div>
-    <p class="muted">Bookings move along by themselves as quotes are accepted, invoices are paid, agreements are marked signed and prep sheets are filled in.
+    <p class="muted">Add people under <strong>To quote</strong> as enquiries come in. Once you draft or write their quote they move to Enquiry, and from then on bookings move along by themselves
+      as quotes are accepted, invoices are paid, agreements are marked signed and prep sheets are filled in.
       Declined quotes, old drafts and events finished more than 45 days ago are left off.</p>`;
+
+  // ---- Add / edit form
+  const form = document.getElementById('lead-form');
+  const f = (n) => document.getElementById(`lead-${n}`);
+  let editing = null;
+  const openForm = (lead) => {
+    editing = lead ? lead.id : null;
+    document.getElementById('lead-form-title').textContent = lead ? `Edit ${lead.name}` : 'Add someone to quote';
+    f('save').textContent = lead ? 'Save' : 'Add';
+    f('name').value = lead ? lead.name : '';
+    f('channel').value = lead ? lead.channel : '';
+    f('contact').value = lead ? lead.contact : '';
+    f('link').value = lead ? lead.link : '';
+    f('date').value = lead ? lead.event_date : '';
+    f('type').value = lead ? lead.event_type : '';
+    f('notes').value = lead ? lead.notes : '';
+    form.hidden = false;
+    form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    f('name').focus();
+  };
+  document.getElementById('lead-add').addEventListener('click', () => openForm(null));
+  f('cancel').addEventListener('click', () => { form.hidden = true; });
+  f('save').addEventListener('click', async () => {
+    const body = {
+      name: f('name').value, channel: f('channel').value, contact: f('contact').value, link: f('link').value,
+      event_date: f('date').value, event_type: f('type').value, notes: f('notes').value,
+    };
+    f('save').disabled = true;
+    try {
+      await api(editing ? `/api/leads/${editing}` : '/api/leads', { method: editing ? 'PUT' : 'POST', json: body });
+      toast(editing ? 'Saved' : `${body.name.trim()} added to To quote`);
+      route();
+    } catch (err) {
+      toast(err.message, true);
+      f('save').disabled = false;
+    }
+  });
+
+  // ---- Card buttons
+  app.querySelectorAll('.card.lead').forEach((card) => {
+    const lead = leads.find((l) => String(l.id) === card.dataset.lead);
+    const draftBox = card.querySelector('.lead-draft');
+    card.addEventListener('click', async (e) => {
+      const act = e.target.dataset && e.target.dataset.act;
+      if (!act) return;
+      if (act === 'edit') openForm(lead);
+      if (act === 'draft') { draftBox.hidden = false; draftBox.querySelector('textarea').focus(); }
+      if (act === 'draft-cancel') draftBox.hidden = true;
+      if (act === 'drop') {
+        if (!confirm(`Remove ${lead.name} from To quote? Use this when they're not going ahead.`)) return;
+        try { await api(`/api/leads/${lead.id}/drop`, { method: 'POST' }); toast('Removed'); route(); } catch (err) { toast(err.message, true); }
+      }
+      if (act === 'write') {
+        e.target.disabled = true;
+        try {
+          const res = await api(`/api/leads/${lead.id}/quote`, { method: 'POST' });
+          location.hash = `#/quote/${res.quote_id}`;
+        } catch (err) { toast(err.message, true); e.target.disabled = false; }
+      }
+      if (act === 'draft-go') {
+        const text = draftBox.querySelector('textarea').value.trim();
+        if (!text) { toast('Paste their conversation first.', true); return; }
+        e.target.disabled = true;
+        card.querySelector('[data-state]').textContent = 'Reading the chat and drafting the quote…';
+        try {
+          const res = await api(`/api/leads/${lead.id}/draft`, { method: 'POST', json: { text } });
+          location.hash = `#/quote/${res.quote_id}`;
+        } catch (err) {
+          toast(err.message, true);
+          e.target.disabled = false;
+          card.querySelector('[data-state]').textContent = '';
+          if (err.data && err.data.enquiry_id) location.hash = `#/enquiry/${err.data.enquiry_id}`;
+        }
+      }
+    });
+  });
 }
 
 /** "12 November 2026 at 14:05", in UK time, from a database timestamp (which is UTC). */

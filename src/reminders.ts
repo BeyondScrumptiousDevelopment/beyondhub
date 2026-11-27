@@ -156,7 +156,7 @@ interface DigestSection { title: string; items: { text: string; link: string }[]
 
 export async function buildDigest(env: Env, s: ReminderSettings, now = new Date()): Promise<DigestSection[]> {
   const today = ukToday(now);
-  const [waiting, overdueInvoices, dueSoon, agreements, prep] = await Promise.all([
+  const [waiting, overdueInvoices, dueSoon, agreements, prep, leads] = await Promise.all([
     waitingThreads(env, s, now),
     env.DB.prepare(
       `SELECT i.id, i.number, i.amount_due_pence - i.paid_pence AS left_pence, ${NEXT_DUE_SQL} AS next_due, q.client_name
@@ -182,8 +182,20 @@ export async function buildDigest(env: Env, s: ReminderSettings, now = new Date(
          AND NOT EXISTS (SELECT 1 FROM prep_sheets p WHERE p.quote_id = q.id AND p.data NOT IN ('', '{}'))
        ORDER BY q.event_date`,
     ).bind(today, today).all<{ id: number; reference: string; client_name: string; event_date: string }>(),
+    env.DB.prepare(
+      "SELECT name, channel, event_type, event_date FROM leads WHERE status = 'open' ORDER BY event_date = '', event_date, id LIMIT 20",
+    ).all<{ name: string; channel: string; event_type: string; event_date: string }>(),
   ]);
   const sections: DigestSection[] = [];
+  if (leads.results.length) {
+    sections.push({
+      title: `Still to quote (${leads.results.length})`,
+      items: leads.results.map((l) => ({
+        text: [l.name, l.event_type, l.event_date ? `event ${ukDate(l.event_date)}` : 'no event date yet', l.channel ? `on ${l.channel}` : ''].filter(Boolean).join(', '),
+        link: '#/pipeline',
+      })),
+    });
+  }
   if (waiting.length) {
     const sorted = [...waiting].sort((a, b) => b.hours - a.hours);
     sections.push({

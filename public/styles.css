@@ -175,7 +175,17 @@ pre.raw { white-space: pre-wrap; word-break: break-word; max-height: 400px; over
 .email.in { border-left-color: var(--powder); }
 .email.out { border-left-color: var(--slate); background: var(--soft); }
 .email:hover { border-color: var(--powder); }
-@media (max-width: 640px) { .board { grid-auto-columns: 80%; } }
+@media (max-width: 640px) { .board { grid-auto-columns: 85%; } }
+.stage.to-quote { background: var(--warn-bg); border-color: var(--warn-border); }
+.card.lead .lead-notes { font-size: 13px; margin-top: 4px; white-space: pre-wrap; }
+.card.lead .lead-actions { gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.card.lead .lead-actions button, .card.lead .lead-draft button { padding: 4px 9px; font-size: 13px; white-space: nowrap; }
+.board { grid-template-columns: minmax(300px, 1.4fr); }
+@media (max-width: 640px) { .board { grid-template-columns: 85%; } }
+.card.lead .lead-draft { margin-top: 8px; }
+.card.lead .lead-draft textarea { min-height: 110px; margin-bottom: 6px; }
+.flag.later { background: transparent; border-color: var(--border); color: var(--muted); }
+.flag.urgent { background: var(--danger); border-color: var(--danger); color: #fff; }
 
 /* Admin-only controls (the server also refuses these actions for non-admins). */
 .admin-note { display: none; color: var(--muted); font-size: 13px; }
