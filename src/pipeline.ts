@@ -47,9 +47,9 @@ export function ukToday(now = new Date()): string {
 
 let ukFormat: Intl.DateTimeFormat | null = null;
 
-export function ukParts(now: Date): { date: string; hour: number; weekday: number } {
+export function ukParts(now: Date): { date: string; hour: number; minute: number; weekday: number } {
   ukFormat ??= new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', weekday: 'short',
+    timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', weekday: 'short',
   });
   const parts = Object.fromEntries(
     ukFormat
@@ -57,5 +57,5 @@ export function ukParts(now: Date): { date: string; hour: number; weekday: numbe
       .map((p) => [p.type, p.value]),
   );
   const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(parts.weekday);
-  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) % 24, weekday };
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) % 24, minute: Number(parts.minute), weekday };
 }

@@ -12,6 +12,7 @@ import {
 import { sanitiseLineItems } from './pricing';
 import * as freeagent from './freeagent';
 import * as gmail from './gmail';
+import * as social from './social';
 import { PIPELINE_SQL, STAGES, stageOf, ukToday, type PipelineQuote } from './pipeline';
 import { getReminderSettings, recipients, runScheduled, waitedFor, waitingThreads } from './reminders';
 import { sendToSubscriptions, validateSubscription, vapidKeys } from './webpush';
@@ -1149,6 +1150,78 @@ app.post('/api/leads/:id/draft', draftLimit, async (c) => {
   ).bind(lead.event_date, lead.event_type, lead.name, leadContext(lead), quoteId).run();
   await c.env.DB.prepare("UPDATE leads SET status = 'quoted', quote_id = ?, updated_at = datetime('now') WHERE id = ?").bind(quoteId, lead.id).run();
   return c.json({ quote_id: quoteId }, 201);
+});
+
+// --- Social media planner ------------------------------------------------------------------
+
+app.get('/api/social', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT ${social.POST_COLUMNS} FROM social_posts
+     WHERE status IN ('idea', 'planned', 'ready') OR (status IN ('posted', 'skipped') AND updated_at >= datetime('now', '-90 days'))
+     ORDER BY post_date = '', post_date, post_time, id DESC`,
+  ).all();
+  return c.json({ posts: results, platforms: social.PLATFORMS, categories: social.CATEGORIES, today: ukToday() });
+});
+
+app.get('/api/social/:id', async (c) => {
+  const row = await c.env.DB.prepare(`SELECT ${social.POST_COLUMNS} FROM social_posts WHERE id = ?`).bind(idParam(c.req.param('id'))).first();
+  if (!row) throw new UserError('Not found', 404);
+  return c.json({ post: row, platforms: social.PLATFORMS, categories: social.CATEGORIES });
+});
+
+app.post('/api/social', async (c) => {
+  const f = social.postFields(await c.req.json<Record<string, unknown>>());
+  const row = await c.env.DB.prepare(
+    `INSERT INTO social_posts (title, category, platforms, status, post_date, post_time, caption, hashtags, media_links, notes, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+  ).bind(f.title, f.category, f.platforms, f.status, f.post_date, f.post_time, f.caption, f.hashtags, f.media_links, f.notes, c.get('userEmail'))
+    .first<{ id: number }>();
+  return c.json({ id: row!.id }, 201);
+});
+
+app.put('/api/social/:id', async (c) => {
+  const id = idParam(c.req.param('id'));
+  const f = social.postFields(await c.req.json<Record<string, unknown>>());
+  const old = await c.env.DB.prepare('SELECT post_date, post_time FROM social_posts WHERE id = ?').bind(id).first<{ post_date: string; post_time: string }>();
+  if (!old) throw new UserError('Not found', 404);
+  // A new date or time gets a fresh reminder.
+  const moved = old.post_date !== f.post_date || old.post_time !== f.post_time;
+  await c.env.DB.prepare(
+    `UPDATE social_posts SET title = ?, category = ?, platforms = ?, status = ?, post_date = ?, post_time = ?, caption = ?, hashtags = ?,
+       media_links = ?, notes = ?, posted_at = CASE WHEN ? = 'posted' THEN COALESCE(posted_at, datetime('now')) ELSE NULL END,
+       reminded_at = CASE WHEN ? THEN NULL ELSE reminded_at END, updated_at = datetime('now') WHERE id = ?`,
+  ).bind(f.title, f.category, f.platforms, f.status, f.post_date, f.post_time, f.caption, f.hashtags, f.media_links, f.notes, f.status, moved ? 1 : 0, id).run();
+  return c.json({ ok: true });
+});
+
+/** "Mark as posted", optionally with a link to the live post. */
+app.post('/api/social/:id/posted', async (c) => {
+  const id = idParam(c.req.param('id'));
+  const b = await c.req.json<{ url?: string }>();
+  const url = str(b.url, 500).trim();
+  if (url && !/^https:\/\/[^\s<>"]+$/i.test(url)) throw new UserError('The link to the post must start with https://');
+  const res = await c.env.DB.prepare(
+    `UPDATE social_posts SET status = 'posted', posted_at = datetime('now'), posted_url = ?,
+       post_date = CASE WHEN post_date = '' THEN date('now') ELSE post_date END, updated_at = datetime('now') WHERE id = ?`,
+  ).bind(url, id).run();
+  if (!res.meta.changes) throw new UserError('Not found', 404);
+  return c.json({ ok: true });
+});
+
+/** Copies a post (often a posted one) back into the ideas bank to reuse. */
+app.post('/api/social/:id/duplicate', async (c) => {
+  const id = idParam(c.req.param('id'));
+  const row = await c.env.DB.prepare(
+    `INSERT INTO social_posts (title, category, platforms, caption, hashtags, media_links, notes, created_by)
+     SELECT title, category, platforms, caption, hashtags, media_links, notes, ? FROM social_posts WHERE id = ? RETURNING id`,
+  ).bind(c.get('userEmail'), id).first<{ id: number }>();
+  if (!row) throw new UserError('Not found', 404);
+  return c.json({ id: row.id }, 201);
+});
+
+app.delete('/api/social/:id', async (c) => {
+  await c.env.DB.prepare('DELETE FROM social_posts WHERE id = ?').bind(idParam(c.req.param('id'))).run();
+  return c.json({ ok: true });
 });
 
 // --- Pipeline ------------------------------------------------------------------------

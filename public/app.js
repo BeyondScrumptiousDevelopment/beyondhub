@@ -145,6 +145,8 @@ const routes = {
   home: renderHome,
   pipeline: renderPipeline,
   emails: renderEmails,
+  social: renderSocial,
+  post: renderPost,
   quotes: renderQuotes,
   new: renderNewEnquiry,
   inbox: renderInbox,
@@ -165,7 +167,7 @@ let currentHash = location.hash;
 async function route() {
   currentHash = location.hash;
   const [, name = 'home', id] = location.hash.split('?')[0].split('/');
-  const section = { quote: 'quotes', invoice: 'invoices', enquiry: 'inbox', prep: 'quotes', 'new-invoice': 'invoices' }[name] || name;
+  const section = { post: 'social', quote: 'quotes', invoice: 'invoices', enquiry: 'inbox', prep: 'quotes', 'new-invoice': 'invoices' }[name] || name;
   document.querySelectorAll('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === section));
   unsavedChanges = false;
   app.innerHTML = '<p class="muted">Loading…</p>';
@@ -2032,5 +2034,253 @@ async function setUpPushButtons(myDevices) {
   });
   test.addEventListener('click', async () => {
     try { await api('/api/push/test', { method: 'POST', json: { endpoint: sub.endpoint } }); toast('Test sent'); } catch (err) { toast(err.message, true); }
+  });
+}
+
+// ---------- social media planner ----------
+
+function dayLabel(iso) {
+  const diff = daysBetween(isoToday(), iso);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Tomorrow';
+  if (diff === -1) return 'Yesterday';
+  return longDate(iso).replace(/ \d{4}$/, '');
+}
+
+function platformChips(platforms) {
+  return String(platforms || '').split(',').filter(Boolean).map((p) => `<span class="chip">${esc(p)}</span>`).join('');
+}
+
+const POST_STATUS_LABELS = { idea: 'Idea', planned: 'Planned', ready: 'Ready', posted: 'Posted', skipped: 'Skipped' };
+
+async function renderSocial() {
+  const data = await api('/api/social');
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  const tab = ['planner', 'ideas', 'posted'].includes(params.get('tab')) ? params.get('tab') : 'planner';
+  const today = data.today;
+  const scheduled = data.posts.filter((p) => p.status === 'planned' || p.status === 'ready');
+  const ideas = data.posts.filter((p) => p.status === 'idea');
+  const done = data.posts.filter((p) => p.status === 'posted' || p.status === 'skipped').sort((a, b) => (b.post_date + b.post_time).localeCompare(a.post_date + a.post_time));
+  const postRow = (p) => `
+    <a class="post-row" href="#/post/${p.id}">
+      <span class="when">${esc(p.post_time)}</span>
+      <span class="what"><div><strong>${esc(p.title)}</strong></div>
+        <div class="chips">${platformChips(p.platforms)}${p.media_links ? `<span class="muted">${p.media_links.split('\n').length} file${p.media_links.split('\n').length === 1 ? '' : 's'}</span>` : '<span class="muted">no files yet</span>'}</div></span>
+      ${badge(p.status === 'ready' ? 'ready' : 'planned')}
+    </a>`;
+
+  let body = '';
+  if (tab === 'planner') {
+    const missed = scheduled.filter((p) => p.post_date < today);
+    const days = Array.from({ length: 14 }, (_, i) => addDays(today, i));
+    const later = scheduled.filter((p) => p.post_date > days[days.length - 1]);
+    body = `
+      ${missed.length ? `<div class="panel warn-panel"><h2 style="margin-top:0">Missed</h2>${missed.map((p) => `
+        <div class="muted">${esc(dayLabel(p.post_date))}</div>${postRow(p)}`).join('')}
+        <p class="muted">Open one to post it now, move it to a new date, or mark it skipped.</p></div>` : ''}
+      <div class="panel planner">${days.map((d) => {
+        const items = scheduled.filter((p) => p.post_date === d);
+        return `<div class="day ${d === today ? 'today' : ''}">
+          <div class="day-head"><strong>${esc(dayLabel(d))}</strong>
+            <a class="add-link" href="#/post/new?date=${d}">+ Add</a></div>
+          ${items.length ? items.map(postRow).join('') : '<div class="muted day-empty">Nothing planned</div>'}
+        </div>`;
+      }).join('')}</div>
+      ${later.length ? `<h2>Later</h2><div class="panel">${later.map((p) => `<div class="muted">${esc(dayLabel(p.post_date))}</div>${postRow(p)}`).join('')}</div>` : ''}`;
+  } else if (tab === 'ideas') {
+    const cat = params.get('cat') || '';
+    const shown = cat ? ideas.filter((p) => p.category === cat) : ideas;
+    const usedCats = data.categories.filter((c) => ideas.some((p) => p.category === c));
+    body = `
+      <div class="row chips-filter">
+        <a class="chip ${cat ? '' : 'on'}" href="#/social?tab=ideas">All (${ideas.length})</a>
+        ${usedCats.map((c) => `<a class="chip ${cat === c ? 'on' : ''}" href="#/social?tab=ideas&cat=${encodeURIComponent(c)}">${esc(c)}</a>`).join('')}
+      </div>
+      <div class="idea-grid">${shown.length ? shown.map((p) => `
+        <div class="card idea">
+          <div class="muted">${esc(p.category || 'Idea')}</div>
+          <div><strong>${esc(p.title)}</strong></div>
+          <div class="chips">${platformChips(p.platforms)}</div>
+          ${p.notes ? `<div class="idea-notes">${esc(p.notes)}</div>` : ''}
+          <div class="row" style="gap:6px;margin-top:8px">
+            <a class="button primary small" href="#/post/${p.id}?schedule=1">Schedule</a>
+            <a class="button small" href="#/post/${p.id}">Edit</a>
+          </div>
+        </div>`).join('') : '<p class="muted">No ideas here yet. Add one with "New idea".</p>'}</div>`;
+  } else {
+    body = `<div class="panel">${done.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>Date</th><th>Post</th><th>Status</th><th></th></tr></thead>
+      <tbody>${done.map((p) => `<tr>
+        <td>${esc(formatDate(p.post_date))}</td>
+        <td><a href="#/post/${p.id}">${esc(p.title)}</a><div class="chips">${platformChips(p.platforms)}</div></td>
+        <td>${badge(p.status)}${p.posted_url ? `<div><a href="${esc(p.posted_url)}" target="_blank" rel="noopener noreferrer">View post</a></div>` : ''}</td>
+        <td class="num"><button data-reuse="${p.id}">Reuse as idea</button></td></tr>`).join('')}</tbody></table></div>`
+      : '<p class="muted">Nothing posted yet. Posts you mark as posted show here for 90 days.</p>'}</div>`;
+  }
+
+  app.innerHTML = `
+    <div class="row"><h1>Social</h1><span class="spacer"></span>
+      <a class="button" href="#/post/new?idea=1">New idea</a>
+      <a class="button primary" href="#/post/new?date=${today}">New post</a></div>
+    <div class="tabs">
+      <a class="${tab === 'planner' ? 'on' : ''}" href="#/social">Planner (${scheduled.length})</a>
+      <a class="${tab === 'ideas' ? 'on' : ''}" href="#/social?tab=ideas">Ideas bank (${ideas.length})</a>
+      <a class="${tab === 'posted' ? 'on' : ''}" href="#/social?tab=posted">Posted</a>
+    </div>
+    ${body}
+    <p class="muted">You get a notification at each post's time (turn notifications on under Settings). Tap it for the caption, hashtags and files, ready to post.</p>`;
+  app.querySelectorAll('[data-reuse]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const res = await api(`/api/social/${b.dataset.reuse}/duplicate`, { method: 'POST' });
+      toast('Copied to the ideas bank');
+      location.hash = `#/post/${res.id}`;
+    } catch (err) { toast(err.message, true); }
+  }));
+}
+
+async function copyText(text, what) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(`${what} copied`);
+  } catch {
+    toast("Couldn't copy. Select the text and copy it instead.", true);
+  }
+}
+
+/** Names a link by where it goes, e.g. "Google Drive file 1". */
+function linkLabel(url, i) {
+  const host = (() => { try { return new URL(url).hostname; } catch { return ''; } })();
+  const where = /drive\.google|docs\.google/.test(host) ? 'Google Drive' : /canva/.test(host) ? 'Canva' : /dropbox/.test(host) ? 'Dropbox' : host.replace(/^www\./, '');
+  return `${where} file ${i + 1}`;
+}
+
+async function renderPost(id) {
+  const isNew = id === 'new' || !id;
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  const data = isNew ? { ...(await api('/api/social')), post: null } : await api(`/api/social/${id}`);
+  const p = data.post || {
+    title: '', category: '', platforms: 'Instagram', status: params.get('idea') ? 'idea' : 'planned',
+    post_date: params.get('idea') ? '' : params.get('date') || isoToday(), post_time: '18:00',
+    caption: '', hashtags: '', media_links: '', notes: '', posted_url: '',
+  };
+  const links = String(p.media_links || '').split('\n').filter(Boolean);
+  const scheduledPost = !isNew && (p.status === 'planned' || p.status === 'ready');
+  const chosen = new Set(String(p.platforms || '').split(',').filter(Boolean));
+  const fullText = () => [document.getElementById('sp-caption').value.trim(), document.getElementById('sp-hashtags').value.trim()].filter(Boolean).join('\n\n');
+
+  app.innerHTML = `
+    <div class="row"><a href="#/social${p.status === 'idea' ? '?tab=ideas' : ''}">← Social</a><span class="spacer"></span>
+      ${!isNew ? badge(p.status) : ''}</div>
+    <h1>${isNew ? (p.status === 'idea' ? 'New idea' : 'New post') : esc(p.title)}</h1>
+    ${scheduledPost ? `
+    <div class="panel post-now">
+      <h2 style="margin-top:0">Ready to post${p.post_date ? ` · ${esc(dayLabel(p.post_date))} ${esc(p.post_time)}` : ''}</h2>
+      <div class="post-actions">
+        <button class="primary" data-copy="all">Copy caption + hashtags</button>
+        <button data-copy="caption">Copy caption</button>
+        <button data-copy="hashtags">Copy hashtags</button>
+        ${links.map((l, i) => `<a class="button" href="${esc(l)}" target="_blank" rel="noopener noreferrer">Open ${esc(linkLabel(l, i))}</a>`).join('')}
+      </div>
+      ${links.length ? '' : '<p class="muted">No files linked yet. Paste the Google Drive links below.</p>'}
+      <div class="row" style="margin-top:12px;align-items:flex-end">
+        <label style="flex:1;min-width:200px">Link to the live post (optional)<input id="sp-posted-url" type="url" placeholder="https://www.instagram.com/p/…"></label>
+        <button id="sp-posted" class="primary">Mark as posted</button>
+      </div>
+    </div>` : ''}
+    ${p.status === 'posted' && p.posted_url ? `<p><a href="${esc(p.posted_url)}" target="_blank" rel="noopener noreferrer">View the live post</a></p>` : ''}
+    <div class="panel">
+      <div class="grid">
+        <label>Title (for you)<input id="sp-title" value="${esc(p.title)}" placeholder="e.g. Pancake station reel, Smith wedding"></label>
+        <label>Type<select id="sp-category"><option value="">Choose…</option>
+          ${data.categories.map((c) => `<option${c === p.category ? ' selected' : ''}>${esc(c)}</option>`).join('')}</select></label>
+        <label>Date (leave empty to keep it as an idea)<input id="sp-date" type="date" value="${esc(p.post_date)}"></label>
+        <label>Time<input id="sp-time" type="time" value="${esc(p.post_time || '18:00')}"></label>
+        <label>Status<select id="sp-status">
+          ${Object.entries(POST_STATUS_LABELS).map(([v, l]) => `<option value="${v}"${v === p.status ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+      </div>
+      <div class="platforms">${data.platforms.map((pl) => `
+        <label class="check"><input type="checkbox" value="${esc(pl)}" ${chosen.has(pl) ? 'checked' : ''}> ${esc(pl)}</label>`).join('')}</div>
+      <label>Caption <span class="muted" id="sp-caption-count"></span><textarea id="sp-caption" style="min-height:150px">${esc(p.caption)}</textarea></label><br>
+      <label>Hashtags <span class="muted" id="sp-hashtag-count"></span><textarea id="sp-hashtags" rows="2" style="min-height:0" placeholder="#londoncakes #pancakestation">${esc(p.hashtags)}</textarea></label><br>
+      <label>Files: Google Drive links, one per line<textarea id="sp-links" rows="3" style="min-height:0" placeholder="https://drive.google.com/file/d/…">${esc(p.media_links)}</textarea></label>
+      <p class="muted">In Google Drive, right-click the file (or tap ⋮ on your phone) → Share → Copy link, and paste it here.</p>
+      <label>Notes<textarea id="sp-notes" rows="2" style="min-height:0" placeholder="Ideas, music, who's in it, what to film">${esc(p.notes)}</textarea></label><br>
+      <div class="row">
+        <button id="sp-save" class="primary">${isNew ? 'Save' : 'Save changes'}</button>
+        ${!isNew ? '<button id="sp-delete" class="danger">Delete</button>' : ''}
+      </div>
+    </div>`;
+
+  const caption = document.getElementById('sp-caption');
+  const hashtags = document.getElementById('sp-hashtags');
+  const counts = () => {
+    const n = caption.value.length;
+    document.getElementById('sp-caption-count').textContent = `${n} characters${n > 2200 ? ' (Instagram allows 2,200)' : ''}`;
+    const tags = (hashtags.value.match(/#[^\s#]+/g) || []).length;
+    document.getElementById('sp-hashtag-count').textContent = `${tags} hashtag${tags === 1 ? '' : 's'}${tags > 30 ? ' (Instagram allows 30)' : ''}`;
+  };
+  caption.addEventListener('input', counts);
+  hashtags.addEventListener('input', counts);
+  counts();
+  ['sp-title', 'sp-caption', 'sp-hashtags', 'sp-links', 'sp-notes', 'sp-date', 'sp-time'].forEach((f) =>
+    document.getElementById(f).addEventListener('input', () => { unsavedChanges = true; }));
+
+  // Picking a date turns an idea into a planned post; clearing it puts it back in the ideas bank.
+  const dateEl = document.getElementById('sp-date');
+  const statusEl = document.getElementById('sp-status');
+  dateEl.addEventListener('change', () => {
+    if (dateEl.value && statusEl.value === 'idea') statusEl.value = 'planned';
+    if (!dateEl.value && (statusEl.value === 'planned' || statusEl.value === 'ready')) statusEl.value = 'idea';
+  });
+  if (params.get('schedule')) { dateEl.value = dateEl.value || isoToday(); dateEl.dispatchEvent(new Event('change')); dateEl.focus(); }
+
+  app.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => {
+    if (b.dataset.copy === 'all') copyText(fullText(), 'Caption and hashtags');
+    else if (b.dataset.copy === 'caption') copyText(caption.value.trim(), 'Caption');
+    else copyText(hashtags.value.trim(), 'Hashtags');
+  }));
+
+  const body = () => ({
+    title: document.getElementById('sp-title').value, category: document.getElementById('sp-category').value,
+    platforms: [...app.querySelectorAll('.platforms input:checked')].map((i) => i.value),
+    status: statusEl.value, post_date: dateEl.value, post_time: document.getElementById('sp-time').value,
+    caption: caption.value, hashtags: hashtags.value, media_links: document.getElementById('sp-links').value,
+    notes: document.getElementById('sp-notes').value,
+  });
+  document.getElementById('sp-save').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try {
+      const b = body();
+      if (isNew) {
+        const res = await api('/api/social', { method: 'POST', json: b });
+        unsavedChanges = false;
+        toast(b.post_date ? 'Post planned' : 'Idea saved');
+        location.hash = `#/post/${res.id}`;
+      } else {
+        await api(`/api/social/${id}`, { method: 'PUT', json: b });
+        unsavedChanges = false;
+        toast('Saved');
+        route();
+      }
+    } catch (err) { toast(err.message, true); e.target.disabled = false; }
+  });
+  const del = document.getElementById('sp-delete');
+  if (del) del.addEventListener('click', async () => {
+    if (!confirm('Delete this post? This can’t be undone.')) return;
+    await api(`/api/social/${id}`, { method: 'DELETE' });
+    unsavedChanges = false;
+    toast('Deleted');
+    location.hash = '#/social';
+  });
+  const posted = document.getElementById('sp-posted');
+  if (posted) posted.addEventListener('click', async () => {
+    posted.disabled = true;
+    try {
+      if (unsavedChanges) await api(`/api/social/${id}`, { method: 'PUT', json: body() });
+      await api(`/api/social/${id}/posted`, { method: 'POST', json: { url: document.getElementById('sp-posted-url').value } });
+      unsavedChanges = false;
+      toast('Marked as posted 🎉');
+      location.hash = '#/social';
+    } catch (err) { toast(err.message, true); posted.disabled = false; }
   });
 }

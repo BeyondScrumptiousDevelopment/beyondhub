@@ -170,6 +170,18 @@ You can also paste a chat or upload an export under **New enquiry**.
   - **Android, Mac or Windows:** turn them on in Chrome, Edge, Firefox or Safari.
   - **Send a test** checks it's working. Notifications go straight from the hub to Apple, Google or Mozilla's push service, encrypted so only your device can read them.
 
+## Social media planner
+
+**Social** in the menu has three tabs:
+
+- **Planner:** the next 14 days, one row per day, with **+ Add** on each day. Posts that passed without being marked posted show under **Missed**.
+- **Ideas bank:** ideas without a date, filtered by type (Client order, Behind the scenes, Seasonal…). It starts with a dozen ideas. **Schedule** gives an idea a date and time.
+- **Posted:** the last 90 days, with links to the live posts. **Reuse as idea** copies one back into the bank.
+
+Each post has a title, type, platforms, date and time, caption, hashtags (with Instagram's limits counted), notes, and **files: Google Drive links, one per line**. Keep the finished photos and videos in Drive and paste each file's share link (Share → Copy link).
+
+At the post's time (UK time) everyone in **Settings → Reminders → Send reminders to** with notifications on gets a **"Time to post"** notification, even during quiet hours. Tapping it opens the post with **Copy caption + hashtags**, buttons to open each file in Google Drive (save it to your phone from there), and **Mark as posted**. The morning summary also lists today's posts, and says when nothing is planned for the next three days.
+
 ## Costs
 
 - Cloudflare Workers, D1, Email Routing and Access (up to 50 users): free tier. The five-minute Gmail check uses a Cron Trigger, which is also free.

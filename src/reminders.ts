@@ -3,6 +3,7 @@ import * as gmail from './gmail';
 import { NEXT_DUE_SQL } from './invoices';
 import { ukParts, ukToday } from './pipeline';
 import { pushTo } from './webpush';
+import { remindDuePosts, socialDigest } from './social';
 
 export interface ReminderSettings {
   reply_hours: number;
@@ -101,6 +102,12 @@ export async function runScheduled(env: Env, now = new Date()): Promise<void> {
   const to = recipients(s, env.ALLOWED_DOMAIN);
   if (!to.length) return;
   const uk = ukParts(now);
+  // Post reminders go at the time you chose, even inside quiet hours.
+  try {
+    await remindDuePosts(env, to, now);
+  } catch (err) {
+    console.error('Post reminders failed', err);
+  }
   if (!isQuiet(uk.hour, s.quiet_start_hour, s.quiet_end_hour)) await sendNotifications(env, s, to, now);
   await maybeSendDigest(env, s, to, now);
 }
@@ -187,6 +194,19 @@ export async function buildDigest(env: Env, s: ReminderSettings, now = new Date(
     ).all<{ name: string; channel: string; event_type: string; event_date: string }>(),
   ]);
   const sections: DigestSection[] = [];
+  const posts = await socialDigest(env, today);
+  if (posts.today.length || (posts.inUse && !posts.nextThreeDays)) {
+    sections.push({
+      title: posts.today.length ? `To post today (${posts.today.length})` : 'Social media',
+      items: [
+        ...posts.today.map((p) => ({
+          text: `${p.post_time} ${p.title}${p.platforms ? ` (${p.platforms.split(',').join(', ')})` : ''}${p.status === 'ready' ? '' : ', not marked ready yet'}`,
+          link: `#/post/${p.id}`,
+        })),
+        ...(posts.nextThreeDays || !posts.inUse ? [] : [{ text: 'Nothing planned for the next three days. Pick something from the ideas bank.', link: '#/social?tab=ideas' }]),
+      ],
+    });
+  }
   if (leads.results.length) {
     sections.push({
       title: `Still to quote (${leads.results.length})`,
