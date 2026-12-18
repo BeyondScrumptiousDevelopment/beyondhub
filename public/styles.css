@@ -225,3 +225,12 @@ label.check input { width: auto; }
 .not-admin .admin-only { display: none !important; }
 .not-admin .admin-note { display: block; }
 .signout { font-size: 13px; color: var(--muted); }
+
+/* Venue documents */
+.venue-link { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+.venue-link img { width: 140px; height: 140px; image-rendering: pixelated; border: 1px solid var(--border); border-radius: 8px; background: #fff; }
+.doc-list { list-style: none; padding: 0; margin: 6px 0; }
+.doc-list li { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.doc-list li:last-child { border-bottom: 0; }
+.doc-list li.expired strong { text-decoration: line-through; }
+.venue-upload { margin-top: 10px; }

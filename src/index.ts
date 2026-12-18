@@ -18,6 +18,7 @@ import { getReminderSettings, recipients, runScheduled, waitedFor, waitingThread
 import { sendToSubscriptions, validateSubscription, vapidKeys } from './webpush';
 import { agreementToJson, createAgreement, findByToken, renewLink, type AgreementContent, type AgreementRow } from './agreements';
 import { messagePage, signPage, signedPage } from './signpage';
+import * as venue from './venuedocs';
 import { emptyPrep, extractPrep, sanitisePrep, type PrepData } from './prep';
 import {
   INVOICE_KINDS, NEXT_DUE_SQL, createInvoice, formatReference, invoiceToJson, nextInvoiceSequence, paidDeposit, refreshPaid,
@@ -145,6 +146,71 @@ app.use('*', async (c, next) => {
   await next();
 });
 
+// ---- Public: venue documents ----------------------------------------------------------------
+// Each confirmed booking has one private link at DOCS_HOST (docs.beyondscrumptious.com/<quote ref>-<code>)
+// for the venue: the event details and documents like the risk assessment, PAT certificate and insurance.
+// Like the signing address it sits outside the staff login and serves nothing else.
+
+const venueDocs = new Hono<AppContext>();
+const VENUE = 'Event documents';
+const venueNotFound = () => messagePage('Link not recognised', "This link isn't valid. Please check you copied the whole link, or ask us for a new one.", VENUE);
+
+venueDocs.use('*', async (c, next) => {
+  const limiter = c.env.API_LIMITER;
+  if (limiter) {
+    const { success } = await limiter.limit({ key: `public:${c.req.header('cf-connecting-ip') ?? 'unknown'}` });
+    if (!success) return c.html(messagePage('Please wait a moment', 'Too many requests. Wait a minute and try again.', VENUE), 429);
+  }
+  await next();
+  c.res.headers.set('Cache-Control', 'no-store');
+  c.res.headers.set('X-Robots-Tag', 'noindex, nofollow');
+});
+
+venueDocs.get('/brand/wordmark-navy.png', (c) => c.env.ASSETS.fetch(new URL('/brand/wordmark-navy.png', c.req.url)));
+venueDocs.get('/', (c) => c.html(messagePage(VENUE, 'Please open the link for your event that Beyond Scrumptious sent you.', VENUE)));
+
+/** The booking a link belongs to, if the link is right and still works. */
+async function venueBooking(env: Env, slug: string): Promise<{ quote: QuoteRow } | { status: 404 | 410; html: string }> {
+  const parsed = venue.parseSlug(slug);
+  if (!parsed) return { status: 404, html: venueNotFound() };
+  const quote = await env.DB.prepare('SELECT * FROM quotes WHERE venue_token = ?').bind(parsed.token).first<QuoteRow>();
+  if (!quote || quote.reference !== parsed.reference) return { status: 404, html: venueNotFound() };
+  const problem = venue.linkProblem(quote, ukToday());
+  if (problem) return { status: 410, html: messagePage('Link no longer active', `${problem} Please contact us if you need these documents.`, VENUE) };
+  return { quote };
+}
+
+venueDocs.get('/:slug{[A-Za-z0-9-]{12,60}}', async (c) => {
+  const found = await venueBooking(c.env, c.req.param('slug'));
+  if (!('quote' in found)) return c.html(found.html, found.status);
+  const { quote } = found;
+  const today = ukToday();
+  const [prep, docs, settings] = await Promise.all([loadPrep(c.env.DB, quote.id), venue.docsForBooking(c.env.DB, quote.id), getSettings(c.env.DB)]);
+  return c.html(venue.venuePage(c.req.param('slug'), quote, prep.data, docs.filter((d) => !venue.isExpired(d, today)),
+    { lines: settings.contact_lines, email: settings.questions_email }));
+});
+
+venueDocs.get('/:slug{[A-Za-z0-9-]{12,60}}/:doc{[0-9]{1,10}}/:name?', async (c) => {
+  const found = await venueBooking(c.env, c.req.param('slug'));
+  if (!('quote' in found)) return c.html(found.html, found.status);
+  const doc = await venue.getDoc(c.env.DB, Number(c.req.param('doc')));
+  if (!doc || (doc.quote_id !== null && doc.quote_id !== found.quote.id) || venue.isExpired(doc, ukToday())) {
+    return c.html(messagePage('Document not found', 'This document is no longer available. Please go back to the event page.', VENUE), 404);
+  }
+  return venue.fileResponse(c.env.DB, doc);
+});
+
+venueDocs.all('*', (c) => c.html(venueNotFound(), 404));
+venueDocs.onError((err, c) => {
+  console.error(err);
+  return c.html(messagePage('Something went wrong', 'Please try again in a moment.', VENUE), 500);
+});
+
+app.use('*', async (c, next) => {
+  if (new URL(c.req.url).hostname === venue.docsHost(c.env)) return venueDocs.fetch(c.req.raw, c.env, c.executionCtx);
+  await next();
+});
+
 app.use('*', requireStaff);
 app.use('*', async (c, next) => {
   c.set('isAdmin', isAdmin(c.env, c.get('userEmail')));
@@ -155,9 +221,11 @@ app.use('/api/*', rateLimit('API_LIMITER', 'Too many requests. Wait a minute and
 // Requests bigger than this are refused before they're read: 1 MB for normal saves,
 // 20 MB for chat uploads.
 app.use('/api/*', async (c, next) => {
-  const isUpload = c.req.method === 'POST' && new URL(c.req.url).pathname === '/api/enquiries';
+  const path = new URL(c.req.url).pathname;
+  const isUpload = c.req.method === 'POST' && path === '/api/enquiries';
+  const isDocUpload = c.req.method === 'POST' && path === '/api/venue-docs';
   return bodyLimit({
-    maxSize: (isUpload ? 20 : 1) * 1024 * 1024,
+    maxSize: isDocUpload ? venue.MAX_DOC_BYTES + 1024 : (isUpload ? 20 : 1) * 1024 * 1024,
     onError: () => { throw new UserError('That is too large to upload.', 413); },
   })(c, next);
 });
@@ -522,6 +590,8 @@ app.delete('/api/quotes/:id', requireAdmin, async (c) => {
   if (agreed?.n) throw new UserError('This quote has a booking agreement, so it can’t be deleted. Void the agreement instead.', 409);
   await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM prep_sheets WHERE quote_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM venue_doc_chunks WHERE doc_id IN (SELECT id FROM venue_docs WHERE quote_id = ?)').bind(id),
+    c.env.DB.prepare('DELETE FROM venue_docs WHERE quote_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM quotes WHERE id = ?').bind(id),
   ]);
   return c.json({ ok: true });
@@ -834,6 +904,111 @@ app.post('/api/agreements/:id/void', requireAdmin, async (c) => {
     .bind(idParam(c.req.param('id')))
     .run();
   return c.json({ ok: true });
+});
+
+// --- Venue documents (the private link for each confirmed booking) -------------------------------
+
+function docJson(d: venue.VenueDocRow, today: string) {
+  return { ...d, expired: venue.isExpired(d, today), business: d.quote_id === null };
+}
+
+async function riskRows(db: D1Database): Promise<string> {
+  const row = await db.prepare('SELECT risk_assessment_rows FROM settings WHERE id = 1').first<{ risk_assessment_rows: string }>();
+  return row?.risk_assessment_rows ?? '';
+}
+
+app.get('/api/venue-docs', async (c) => {
+  const today = ukToday();
+  const [docs, rows] = await Promise.all([venue.businessDocs(c.env.DB), riskRows(c.env.DB)]);
+  return c.json({ docs: docs.map((d) => docJson(d, today)), kinds: venue.DOC_KINDS, risk_rows: rows });
+});
+
+app.put('/api/venue-docs/risk-template', requireAdmin, async (c) => {
+  const b = await c.req.json<Record<string, unknown>>();
+  await c.env.DB.prepare('UPDATE settings SET risk_assessment_rows = ? WHERE id = 1').bind(str(b.rows, 30_000)).run();
+  return c.json({ ok: true });
+});
+
+/** Upload: the file is the request body; its details are in the query string. */
+app.post('/api/venue-docs', async (c) => {
+  const q = c.req.query();
+  const quoteId = q.quote_id ? idParam(q.quote_id) : null;
+  if (quoteId === null && !c.get('isAdmin')) throw new UserError('Only admins can change the documents shown on every booking.', 403);
+  if (quoteId !== null && !(await c.env.DB.prepare('SELECT id FROM quotes WHERE id = ?').bind(quoteId).first())) throw new UserError('Quote not found', 404);
+  const kind = venue.DOC_KINDS[q.kind ?? ''] ? q.kind! : 'other';
+  const title = str(q.title, 120).trim() || venue.DOC_KINDS[kind];
+  const bytes = new Uint8Array(await c.req.arrayBuffer());
+  if (!bytes.length) throw new UserError('Choose a file to upload.');
+  const id = await venue.storeDoc(c.env.DB, {
+    quote_id: quoteId, kind, title, file_name: str(q.file_name, 200) || title, expires_on: isoDate(q.expires_on), by: c.get('userEmail'),
+  }, bytes);
+  // A booking has one risk assessment: a new one replaces the last.
+  if (quoteId !== null && kind === 'risk_assessment') {
+    const { results } = await c.env.DB.prepare("SELECT id FROM venue_docs WHERE quote_id = ? AND kind = 'risk_assessment' AND id != ?")
+      .bind(quoteId, id).all<{ id: number }>();
+    for (const old of results) await venue.deleteDoc(c.env.DB, old.id);
+  }
+  return c.json({ id }, 201);
+});
+
+async function editableDoc(c: { env: Env; get: (k: 'isAdmin') => boolean }, rawId: string) {
+  const doc = await venue.getDoc(c.env.DB, idParam(rawId));
+  if (!doc) throw new UserError('Document not found', 404);
+  if (doc.quote_id === null && !c.get('isAdmin')) throw new UserError('Only admins can change the documents shown on every booking.', 403);
+  return doc;
+}
+
+app.put('/api/venue-docs/:id', async (c) => {
+  const doc = await editableDoc(c, c.req.param('id'));
+  const b = await c.req.json<Record<string, unknown>>();
+  const kind = venue.DOC_KINDS[str(b.kind, 40)] ? str(b.kind, 40) : doc.kind;
+  await c.env.DB.prepare("UPDATE venue_docs SET title = ?, kind = ?, expires_on = ?, updated_at = datetime('now') WHERE id = ?")
+    .bind(str(b.title, 120).trim() || doc.title, kind, isoDate(b.expires_on), doc.id).run();
+  return c.json({ ok: true });
+});
+
+app.delete('/api/venue-docs/:id', async (c) => {
+  const doc = await editableDoc(c, c.req.param('id'));
+  await venue.deleteDoc(c.env.DB, doc.id);
+  return c.json({ ok: true });
+});
+
+app.get('/api/venue-docs/:id/file', async (c) => {
+  const doc = await venue.getDoc(c.env.DB, idParam(c.req.param('id')));
+  if (!doc) throw new UserError('Document not found', 404);
+  return venue.fileResponse(c.env.DB, doc, c.req.query('download') === '1');
+});
+
+/** The booking's venue link and documents. Confirmed bookings get a link the first time it's asked for. */
+app.get('/api/quotes/:id/venue', async (c) => {
+  const id = idParam(c.req.param('id'));
+  let quote = await c.env.DB.prepare('SELECT * FROM quotes WHERE id = ?').bind(id).first<QuoteRow & { venue_token: string | null }>();
+  if (!quote) throw new UserError('Not found', 404);
+  if (quote.status === 'accepted' && !quote.venue_token) {
+    await c.env.DB.prepare('UPDATE quotes SET venue_token = ? WHERE id = ? AND venue_token IS NULL').bind(venue.newVenueToken(), id).run();
+    quote = (await c.env.DB.prepare('SELECT * FROM quotes WHERE id = ?').bind(id).first<QuoteRow & { venue_token: string | null }>())!;
+  }
+  const today = ukToday();
+  const [docs, rows] = await Promise.all([venue.docsForBooking(c.env.DB, id), riskRows(c.env.DB)]);
+  return c.json({
+    link: quote.venue_token ? venue.venueLink(c.env, quote.reference, quote.venue_token) : '',
+    problem: venue.linkProblem(quote, today),
+    expires_on: venue.linkExpiresOn(quote),
+    services: venue.servicesOf(JSON.parse(quote.line_items || '[]')),
+    docs: docs.map((d) => docJson(d, today)),
+    kinds: venue.DOC_KINDS,
+    risk_rows: rows,
+  });
+});
+
+/** A new code for the link; the old link stops working. */
+app.post('/api/quotes/:id/venue/new-link', async (c) => {
+  const id = idParam(c.req.param('id'));
+  const quote = await c.env.DB.prepare('SELECT reference FROM quotes WHERE id = ?').bind(id).first<{ reference: string }>();
+  if (!quote) throw new UserError('Not found', 404);
+  const token = venue.newVenueToken();
+  await c.env.DB.prepare('UPDATE quotes SET venue_token = ? WHERE id = ?').bind(token, id).run();
+  return c.json({ link: venue.venueLink(c.env, quote.reference, token) });
 });
 
 // --- Event prep sheets -------------------------------------------------------------

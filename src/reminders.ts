@@ -253,6 +253,34 @@ export async function buildDigest(env: Env, s: ReminderSettings, now = new Date(
       items: prep.results.map((q) => ({ text: `${q.client_name || 'Client'} (${q.reference}), ${ukDate(q.event_date)}`, link: `#/prep/${q.id}` })),
     });
   }
+  // Venue documents: certificates running out, and events coming up without a risk assessment.
+  const [expiring, noRisk] = await Promise.all([
+    env.DB.prepare(
+      `SELECT title, expires_on FROM venue_docs WHERE quote_id IS NULL AND expires_on <> '' AND expires_on <= date(?, '+30 days')
+       ORDER BY expires_on`,
+    ).bind(today).all<{ title: string; expires_on: string }>(),
+    env.DB.prepare(
+      `SELECT q.id, q.reference, q.client_name, q.event_date FROM quotes q
+       WHERE q.status = 'accepted' AND q.event_date BETWEEN ? AND date(?, '+7 days')
+         AND NOT EXISTS (SELECT 1 FROM venue_docs d WHERE d.quote_id = q.id AND d.kind = 'risk_assessment')
+       ORDER BY q.event_date`,
+    ).bind(today, today).all<{ id: number; reference: string; client_name: string; event_date: string }>(),
+  ]);
+  if (expiring.results.length) {
+    sections.push({
+      title: 'Venue documents to renew',
+      items: expiring.results.map((d) => ({
+        text: `${d.title}: ${d.expires_on < today ? 'expired' : 'expires'} ${ukDate(d.expires_on)}${d.expires_on < today ? ', hidden from venues until replaced' : ''}`,
+        link: '#/venue-docs',
+      })),
+    });
+  }
+  if (noRisk.results.length) {
+    sections.push({
+      title: 'Events this week without a risk assessment',
+      items: noRisk.results.map((q) => ({ text: `${q.client_name || 'Client'} (${q.reference}), ${ukDate(q.event_date)}`, link: `#/quote/${q.id}` })),
+    });
+  }
   return sections;
 }
 

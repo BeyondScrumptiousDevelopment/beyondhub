@@ -73,7 +73,7 @@ In the Cloudflare dashboard, go to **Zero Trust**. The free plan covers up to 50
 
 1. **Settings → Authentication → Login methods:** "One-time PIN" works with no extra setup (you get a code by email). To sign in with Google instead, add Google Workspace.
 2. **Access → Applications → Add an application → Self-hosted.**
-   - Domain: `hub.beyondscrumptious.com`
+   - Domain: `hub.beyondscrumptious.com` (only this one: `sign.` and `docs.` must stay public)
    - Policy: **Allow**, with the rule **Emails ending in** `@beyondscrumptious.com`
 3. Open the application and copy its **Application Audience (AUD) Tag**. Your team domain is shown under **Settings → Custom pages** (it looks like `yourteam.cloudflareaccess.com`).
 4. Put both into `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN` in `wrangler.jsonc`, then deploy:
@@ -235,7 +235,29 @@ Anything unknown shows as "To be confirmed", so fill in the prep sheet (**Fill f
 - **Quantities** worked out from the quote with the SOP's planning figures (pancakes: 4 per guest, about 110 per 900ml batter bottle, about 50 per batch, 2 staff or 3 from 251 guests, 2 or 2.5 hours of service; croffles: count, venue needs, setup time; cakes: the items).
 - **Fill from chat:** Claude reads the original WhatsApp chat and the quote and fills in arrival and service times, the contact on the day, the address, access, power, allergies, selections and design notes. It only fills empty fields, never what staff typed, and it only uses what the chat actually says.
 - **Checklist:** a starting checklist for the product, which you can tick, edit and add to.
-- **PDF:** a printable sheet with allergies highlighted at the top, marked "Internal · not for clients".
+- **PDF:** a printable sheet with allergies highlighted at the top, marked "Internal · not for clients". For confirmed bookings it ends with the venue documents QR code and link.
+
+## Venue documents
+
+Every confirmed (accepted) booking gets its own private link for the venue, for example
+`https://docs.beyondscrumptious.com/Q-2026-0012-k7f3x9abmn`. The quote reference is in the link, so it's easy to match to the booking,
+and the random code at the end means nobody can guess another booking's link. No sign-in is needed, so the venue can open it straight away.
+
+- **What venues see:** the event, date, venue, arrival and service times, what we're providing, the documents, and your contact lines.
+  Never prices or the client's contact details.
+- **On the quote page** (Venue documents panel): copy the link, copy a ready-made message, open it, or let someone scan the QR code.
+  **New link** makes a fresh code and the old link stops working. Links work until 60 days after the event. The link and QR code are also printed
+  at the end of the event prep sheet PDF, so the team has them on the day.
+- **Risk assessment:** **Create risk assessment** builds a branded PDF for that event from the quote and the prep sheet (venue, address, times,
+  power, access, dietary needs) and the hazards that apply to its services (pancake, croffle, cake, and weather if it's outdoors). It's saved to
+  the link straight away; **Update** replaces it. The hazards are edited under **Venue docs → Risk assessment hazards**, one per line:
+  `Applies to | Hazard | Who might be harmed | Control measures | Risk`.
+- **Business documents** (**Venue docs** in the menu): upload your PAT test certificate, public liability insurance, food hygiene certificates and
+  so on once, with their expiry dates, and they appear on every booking's link. Expired documents are hidden from venues, and the morning summary
+  lists anything expiring within 30 days and events this week without a risk assessment. PDFs and photos (JPEG, PNG) up to 10 MB.
+- **Documents for one booking only:** add them from the quote page.
+
+`docs.beyondscrumptious.com` must stay **outside** Cloudflare Access, like `sign.`: only the venue pages and their files are served there.
 
 ## Security
 

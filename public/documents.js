@@ -714,7 +714,7 @@ async function downloadAgreementDocument(a, settings) {
 
 // ---------- Event prep sheet (internal) ----------
 
-async function downloadPrepDocument(q, prep, facts, settings) {
+async function downloadPrepDocument(q, prep, facts, settings, venueLink = '') {
   const assets = await loadPdfAssets();
   const doc = newBrandedDoc(assets);
   const { left: L, right: R } = DOC;
@@ -774,7 +774,131 @@ async function downloadPrepDocument(q, prep, facts, settings) {
   }
   if (prep.notes) { flow.heading('Notes'); flow.para(prep.notes, { color: DOC.navy }); }
 
+  // If the venue asks for the risk assessment, PAT certificate or insurance: scan or share this.
+  if (venueLink) {
+    flow.ensure(46);
+    flow.heading('Venue documents');
+    const qrTop = flow.y - 2;
+    await drawQr(doc, venueLink, L, qrTop, 30);
+    flow.para('If the venue asks for our risk assessment, PAT test certificate, insurance or food hygiene certificates, let them scan this code or send them the link:', { x: L + 36, width: R - L - 36, color: DOC.navy });
+    flow.para(venueLink, { x: L + 36, width: R - L - 36 });
+    flow.y = Math.max(flow.y, qrTop + 36);
+  }
+
   drawFooters(doc, settings, 'EVENT PREP', 'INTERNAL · NOT FOR CLIENTS');
   doc.setProperties({ title: `Event prep ${q.reference}`, author: settings.business_name });
   doc.save(`${safeFileName(`Event prep ${q.event_date || ''} ${q.client_name || q.reference}`)}.pdf`);
+}
+
+// ---------- Risk assessment (shown to venues on the booking's documents link) ----------
+
+const OUTDOOR_WORDS = /\b(outdoors?|outside|garden|marquee|field|gazebo|tent|festival|park|lawn|courtyard|terrace)\b/i;
+
+/** Which services a booking has, from its line items: pancake, croffle, cake. */
+function riskTags(q) {
+  const text = (q.line_items || []).map((i) => String(i.description || '')).join(' \n ').toLowerCase();
+  const tags = [];
+  if (/pancake/.test(text)) tags.push('pancake');
+  if (/croffle/.test(text)) tags.push('croffle');
+  if (/\bcakes?\b/.test(text.replace(/pancakes?/g, ''))) tags.push('cake');
+  return tags;
+}
+
+function looksOutdoor(q, prep) {
+  return OUTDOOR_WORDS.test([q.venue, q.event_type, q.summary, prep.venue_address, prep.access_parking, prep.power_setup, prep.notes].join(' '));
+}
+
+/**
+ * The hazard rows that apply to this booking. Each line of the template is
+ * "Applies to | Hazard | Who might be harmed | Control measures | Risk".
+ */
+function riskRowsFor(template, tags, outdoor) {
+  const have = new Set([...tags, ...(outdoor ? ['outdoor'] : [])]);
+  const unknownServices = !tags.length; // nothing recognised: keep every service's rows, to be safe
+  return String(template || '').split('\n').map((line) => line.split('|').map((s) => s.trim()))
+    .filter((cells) => cells.length >= 4 && cells[1])
+    .filter(([applies]) => {
+      const wants = applies.toLowerCase().split(/[,/&]| and /).map((s) => s.trim()).filter(Boolean);
+      if (!wants.length || wants.includes('all')) return true;
+      return wants.some((w) => have.has(w.replace(/s$/, '')) || (unknownServices && w !== 'outdoor'));
+    })
+    .map(([, hazard, who, controls, risk = '']) => [hazard, who, controls, risk]);
+}
+
+/** Builds the booking's risk assessment and returns it as a PDF Blob. */
+async function buildRiskAssessmentPdf(q, prep, opts, settings) {
+  const assets = await loadPdfAssets();
+  const doc = newBrandedDoc(assets);
+  const { left: L, right: R } = DOC;
+  const services = opts.services.length ? opts.services.join(', ') : 'Desserts';
+  const today = isoToday();
+  drawHeader(doc, assets, settings);
+  drawBand(doc, 'RISK ASSESSMENT', ['RISK', 'assessment'], [
+    ['Event date', docDate(q.event_date) || '–'], ['Booking ref.', q.reference], ['Assessed', docDate(today)],
+  ]);
+  const y = drawDetailBlocks(doc, 'Event', [
+    ['Event', q.event_type], ['Venue', q.venue], ['Guests', q.guests ? String(q.guests) : ''],
+  ], 'Our service', [
+    ['Service', services], ['Arrive', prep.arrival_time], ['Serving', prep.service_time || q.event_time],
+  ]);
+  const flow = textFlow(doc, assets, settings, y);
+
+  flow.heading('About this assessment');
+  flow.para(`This risk assessment covers ${settings.business_name}'s ${services.toLowerCase()} at ${q.venue || 'the venue'}${q.event_date ? ` on ${docDate(q.event_date)}` : ''}${opts.outdoor ? ', which is outdoors or partly outdoors' : ''}. `
+    + 'It lists the hazards from our equipment, food and team at the event, who could be harmed, and the controls we put in place. '
+    + 'Risk ratings are after those controls. We check the setup again with the venue on arrival and follow the venue\'s own rules and emergency procedures.');
+
+  const eventRows = [
+    ['Address', prep.venue_address], ['Access & parking', prep.access_parking], ['Power & setup', prep.power_setup],
+    ['Dietary needs', prep.allergies ? prep.allergies : 'None notified by the client. Allergen information is available at the stand.'],
+  ].filter(([, v]) => String(v || '').trim());
+  if (eventRows.length) {
+    flow.heading('Event details');
+    flow.rows(eventRows, { labelWidth: 40 });
+  }
+
+  flow.ensure(30);
+  flow.heading('Hazards and controls');
+  window.autoTable(doc, {
+    startY: flow.y - 2,
+    margin: { left: L, right: DOC.pageW - R, top: 40, bottom: 22 },
+    head: [['HAZARD', 'WHO MIGHT BE HARMED', 'CONTROL MEASURES', 'RISK']],
+    body: opts.rows.map((r) => r.map(docText)),
+    theme: 'plain',
+    styles: { font: 'DMSans', fontSize: 8, textColor: DOC.slate, cellPadding: { top: 3, bottom: 3, left: 2, right: 2 }, valign: 'top', overflow: 'linebreak' },
+    headStyles: { font: 'DMSans', fontSize: 6.2, textColor: DOC.navy, cellPadding: { top: 1, bottom: 3, left: 2, right: 2 } },
+    columnStyles: { 0: { cellWidth: 44, textColor: DOC.navy }, 1: { cellWidth: 28 }, 2: { cellWidth: 'auto' }, 3: { cellWidth: 16, textColor: DOC.navy } },
+    didDrawCell: (data) => {
+      if (data.section === 'head' && data.column.index === 0) rule(doc, L, data.cell.y + data.cell.height, R, DOC.navy, 0.3);
+      if (data.section === 'body' && data.column.index === 0) rule(doc, L, data.cell.y + data.cell.height, R);
+    },
+    didDrawPage: (data) => { if (data.pageNumber > 1) drawHeader(doc, assets, settings); },
+  });
+  flow.y = doc.lastAutoTable.finalY + 10;
+
+  flow.heading('Sign-off');
+  flow.rows([
+    ['Assessed by', `${opts.assessor ? `${opts.assessor}, ` : ''}${settings.business_name}`],
+    ['Date', docDate(today)],
+    ['Review', 'Reviewed on arrival with the venue, and updated if the setup or conditions change on the day.'],
+    ['Documents', 'PAT test certificate, public liability insurance and food hygiene certificates are available on the same page as this assessment.'],
+  ], { labelWidth: 40 });
+
+  drawFooters(doc, settings, 'RISK ASSESSMENT');
+  doc.setProperties({ title: `Risk assessment ${q.reference}`, author: settings.business_name });
+  return doc.output('blob');
+}
+
+/** A QR code drawn as squares, so it stays sharp when printed. */
+async function drawQr(doc, text, x, y, size) {
+  if (!window.qrcode) await loadScript('/vendor/qrcode.js');
+  const qr = window.qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  const n = qr.getModuleCount();
+  const cell = size / n;
+  doc.setFillColor(...DOC.navy);
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) if (qr.isDark(r, c)) doc.rect(x + c * cell, y + r * cell, cell + 0.02, cell + 0.02, 'F');
+  }
 }

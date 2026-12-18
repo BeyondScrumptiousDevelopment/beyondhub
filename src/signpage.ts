@@ -4,7 +4,7 @@ import { longDate } from './agreements';
 // The client-facing signing page. It is rendered on the server as a single self-contained page
 // (no app scripts or data), and only ever shows the one agreement its private link belongs to.
 
-const esc = (v: unknown) =>
+export const esc = (v: unknown) =>
   String(v ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch]!);
 
 const pounds = (pence: number) =>
@@ -55,13 +55,13 @@ a { color:var(--navy); }
 footer { margin-top:32px; padding-top:12px; border-top:1px solid var(--tint); font-size:11px; letter-spacing:.14em; text-transform:uppercase; color:var(--slate); }
 `;
 
-function page(title: string, body: string): string {
+export function page(title: string, body: string, kicker = 'Booking agreement'): string {
   return `<!doctype html><html lang="en-GB"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex, nofollow">
 <title>${esc(title)}</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@1,300&family=DM+Sans:wght@400;600&family=Playfair+Display&display=swap">
 <style>${STYLE}</style></head><body><div class="wrap">
-<header><img src="/brand/wordmark-navy.png" alt="Beyond Scrumptious"><span>Booking agreement</span></header>
+<header><img src="/brand/wordmark-navy.png" alt="Beyond Scrumptious"><span>${esc(kicker)}</span></header>
 ${body}
 <footer>Beyond Scrumptious</footer></div></body></html>`;
 }
@@ -75,9 +75,9 @@ export function ukDateTime(utc: string): string {
   return `${date} at ${time}`;
 }
 
-export function messagePage(title: string, message: string): string {
-  return page(title, `<div class="band"><div class="kind">Booking agreement</div><h1>${esc(title)}</h1></div>
-    <div class="card"><p>${esc(message)}</p></div>`);
+export function messagePage(title: string, message: string, kicker = 'Booking agreement'): string {
+  return page(title, `<div class="band"><div class="kind">${esc(kicker)}</div><h1>${esc(title)}</h1></div>
+    <div class="card"><p>${esc(message)}</p></div>`, kicker);
 }
 
 /** Content made before blocks existed had plain paragraphs. */

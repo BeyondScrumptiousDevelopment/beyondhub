@@ -143,6 +143,7 @@ function longDate(iso) {
 
 const routes = {
   home: renderHome,
+  'venue-docs': renderVenueDocs,
   pipeline: renderPipeline,
   emails: renderEmails,
   social: renderSocial,
@@ -528,6 +529,12 @@ async function renderQuote(id) {
         <div id="agreement-box" style="margin-top:10px"></div>
       </div>
 
+      <div class="panel" id="venue-panel">
+        <div class="row"><h2 style="margin:0">Venue documents</h2><span class="spacer"></span>
+          <a class="button" href="#/venue-docs">Business documents</a></div>
+        <div id="venue-box" style="margin-top:10px"><p class="muted">Loading…</p></div>
+      </div>
+
       <div class="panel" id="invoices-panel">
         <h2 style="margin-top:0">Invoices</h2>
         <div id="invoice-list"></div>
@@ -708,8 +715,12 @@ async function renderQuote(id) {
   }
 
   async function save() {
+    const wasAccepted = q.status === 'accepted';
     await api(`/api/quotes/${id}`, { method: 'PUT', json: collect() });
     unsavedChanges = false;
+    q.status = collect().status || q.status;
+    // Saving as accepted creates the booking's venue link.
+    if ((q.status === 'accepted') !== wasAccepted) renderVenueBox(id, save).catch(() => {});
   }
 
   document.getElementById('save').addEventListener('click', async (e) => {
@@ -964,6 +975,10 @@ async function renderQuote(id) {
   renderLines();
   renderInvoices().catch((err) => { document.getElementById('invoice-list').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
   renderAgreementBox().catch((err) => { document.getElementById('agreement-box').innerHTML = `<div class="warn">${esc(err.message)}</div>`; });
+  renderVenueBox(id, save).catch((err) => {
+    const box = document.getElementById('venue-box');
+    if (box) box.innerHTML = `<div class="warn">${esc(err.message)}</div>`;
+  });
   renderEmailTimeline(id, q).catch((err) => {
     const box = document.getElementById('email-timeline');
     if (box) box.innerHTML = `<div class="warn">${esc(err.message)}</div>`;
@@ -1844,7 +1859,8 @@ async function renderPrep(quoteId) {
     e.target.disabled = true;
     try {
       if (unsavedChanges) await save();
-      await downloadPrepDocument(q, prep, facts, settings);
+      const venue = await api(`/api/quotes/${quoteId}/venue`).catch(() => null);
+      await downloadPrepDocument(q, prep, facts, settings, venue && venue.link && !venue.problem ? venue.link : '');
     } catch (err) { toast(`Couldn't make the PDF: ${err.message}`, true); } finally { e.target.disabled = false; }
   });
 }
@@ -2282,5 +2298,205 @@ async function renderPost(id) {
       toast('Marked as posted 🎉');
       location.hash = '#/social';
     } catch (err) { toast(err.message, true); posted.disabled = false; }
+  });
+}
+
+// ---------- venue documents ----------
+// Each confirmed booking has a private link for the venue (docs.beyondscrumptious.com/<ref>-<code>) with the
+// event details, the booking's risk assessment and the business documents (PAT, insurance, hygiene).
+
+const MAX_VENUE_DOC = 10 * 1024 * 1024;
+
+async function uploadVenueDoc(body, fileName, params) {
+  if (body.size > MAX_VENUE_DOC) throw new Error('That file is over 10 MB. Save it smaller and try again.');
+  const qs = new URLSearchParams({ ...params, file_name: fileName });
+  const res = await fetch(`/api/venue-docs?${qs}`, {
+    method: 'POST',
+    headers: { 'X-Requested-With': 'beyondhub', 'Content-Type': body.type || 'application/octet-stream' },
+    body,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+  return data;
+}
+
+function venueDocLine(d, { removable = false } = {}) {
+  const state = d.expired ? '<span class="badge declined">expired</span>'
+    : d.expires_on ? `<span class="muted">valid until ${esc(formatDate(d.expires_on))}</span>` : '';
+  return `<li class="${d.expired ? 'expired' : ''}">
+    <div><strong>${esc(d.title)}</strong> ${state}
+      <div class="muted">${esc(d.business ? 'On every booking' : 'This booking only')} · ${d.content_type === 'application/pdf' ? 'PDF' : 'Image'}, ${esc(fileSize(d.size))}${d.expired ? ' · hidden from venues until replaced' : ''}</div></div>
+    <span class="row" style="gap:6px"><a class="button" href="/api/venue-docs/${d.id}/file" target="_blank" rel="noopener">View</a>
+      ${removable ? `<button data-doc-remove="${d.id}" class="danger${d.business ? ' admin-only' : ''}">Remove</button>` : ''}</span></li>`;
+}
+
+function fileSize(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function venueUploadForm(kinds, prefix) {
+  return `<div class="grid venue-upload">
+      <label>Type<select id="${prefix}-kind">${Object.entries(kinds).filter(([k]) => k !== 'risk_assessment')
+        .map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select></label>
+      <label>Name shown to the venue<input id="${prefix}-title" placeholder="e.g. PAT test certificate 2026"></label>
+      <label>Valid until (optional)<input id="${prefix}-expires" type="date"></label>
+      <label>File (PDF or photo, up to 10 MB)<input id="${prefix}-file" type="file" accept="application/pdf,image/jpeg,image/png"></label>
+    </div>
+    <div class="row" style="margin-top:8px"><button id="${prefix}-upload" class="primary">Upload</button></div>`;
+}
+
+function bindVenueUpload(prefix, extra, done) {
+  const button = document.getElementById(`${prefix}-upload`);
+  const kind = document.getElementById(`${prefix}-kind`);
+  const title = document.getElementById(`${prefix}-title`);
+  kind.addEventListener('change', () => { if (!title.value) title.placeholder = kind.options[kind.selectedIndex].text; });
+  button.addEventListener('click', async () => {
+    const file = document.getElementById(`${prefix}-file`).files[0];
+    if (!file) { toast('Choose a file first', true); return; }
+    button.disabled = true;
+    button.textContent = 'Uploading…';
+    try {
+      await uploadVenueDoc(file, file.name, {
+        ...extra, kind: kind.value, title: title.value.trim() || kind.options[kind.selectedIndex].text,
+        expires_on: document.getElementById(`${prefix}-expires`).value,
+      });
+      toast('Uploaded');
+      done();
+    } catch (err) {
+      toast(err.message, true);
+      button.disabled = false;
+      button.textContent = 'Upload';
+    }
+  });
+}
+
+function bindVenueRemove(root, done) {
+  root.querySelectorAll('[data-doc-remove]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Remove this document? Venues will no longer see it.')) return;
+    try { await api(`/api/venue-docs/${b.dataset.docRemove}`, { method: 'DELETE' }); toast('Removed'); done(); } catch (err) { toast(err.message, true); }
+  }));
+}
+
+async function showQr(img, text) {
+  if (!window.qrcode) await loadScript('/vendor/qrcode.js');
+  const qr = window.qrcode(0, 'M');
+  qr.addData(text);
+  qr.make();
+  img.src = qr.createDataURL(4, 2);
+}
+
+/** The "Venue documents" panel on a quote. `save` saves unsaved edits on the quote first. */
+async function renderVenueBox(quoteId, save) {
+  const box = document.getElementById('venue-box');
+  if (!box) return;
+  const [v, prepRes] = await Promise.all([api(`/api/quotes/${quoteId}/venue`), api(`/api/quotes/${quoteId}/prep`)]);
+  if (!document.body.contains(box)) return;
+  if (!v.link) {
+    box.innerHTML = `<p class="muted">When this quote is saved as <strong>accepted</strong>, the booking gets its own link for the venue,
+      with the event details, a risk assessment made for this event, and your PAT, insurance and hygiene certificates.</p>`;
+    return;
+  }
+  const prep = prepRes.data;
+  const risk = v.docs.find((d) => !d.business && d.kind === 'risk_assessment');
+  const others = v.docs.filter((d) => d !== risk);
+  const live = v.docs.filter((d) => !d.expired);
+  const missing = [['pat', 'PAT test certificate'], ['insurance', 'public liability insurance'], ['hygiene', 'food hygiene certificate']]
+    .filter(([k]) => !live.some((d) => d.kind === k)).map(([, l]) => l);
+  const q = await api(`/api/quotes/${quoteId}`);
+  box.innerHTML = `
+    ${v.problem ? `<div class="warn">${esc(v.problem)} The link won't open until this is fixed.</div><br>` : ''}
+    <p class="muted">Send this link to the venue or let them scan the code. It shows the event details and the documents below, never prices or the client's contact details.
+      ${v.expires_on ? `It works until ${esc(formatDate(v.expires_on))}.` : ''}</p>
+    <div class="venue-link">
+      <img id="venue-qr" alt="QR code for the venue link" width="140" height="140">
+      <div style="flex:1;min-width:220px">
+        <input id="venue-link" readonly value="${esc(v.link)}">
+        <div class="row" style="margin-top:8px"><button id="venue-copy" class="primary">Copy link</button>
+          <button id="venue-copy-msg">Copy message</button>
+          <a class="button" href="${esc(v.link)}" target="_blank" rel="noopener">Open</a>
+          <button id="venue-new">New link</button></div>
+      </div>
+    </div>
+    <h3>Risk assessment</h3>
+    ${risk ? `<ul class="doc-list">${venueDocLine(risk)}</ul><p class="muted">Made ${esc(formatDate(risk.created_at))}. Update it if the prep sheet or line items change.</p>`
+      : '<p class="muted">Not made yet. It\'s built from this quote and the event prep sheet, so fill those in first.</p>'}
+    <div class="row">
+      <label style="flex-direction:row;align-items:center;gap:8px;margin:0"><input id="venue-outdoor" type="checkbox" style="width:auto" ${looksOutdoor(q, prep) ? 'checked' : ''}> Outdoors (adds weather hazards)</label>
+      <button id="venue-risk" class="primary">${risk ? 'Update risk assessment' : 'Create risk assessment'}</button>
+      <a class="button" href="#/prep/${quoteId}">Event prep sheet</a>
+    </div>
+    <h3>Documents on the link</h3>
+    ${missing.length ? `<div class="warn">Not on the link yet: ${esc(missing.join(', '))}. <a href="#/venue-docs">Add business documents</a></div>` : ''}
+    ${others.length ? `<ul class="doc-list">${others.map((d) => venueDocLine(d, { removable: !d.business })).join('')}</ul>` : '<p class="muted">None yet.</p>'}
+    <details style="margin-top:10px"><summary>Add a document for this booking only</summary>${venueUploadForm(v.kinds, 'vb')}</details>`;
+
+  const refresh = () => renderVenueBox(quoteId, save).catch((err) => toast(err.message, true));
+  showQr(document.getElementById('venue-qr'), v.link).catch(() => {});
+  document.getElementById('venue-copy').addEventListener('click', () => copyText(v.link, 'Link'));
+  document.getElementById('venue-copy-msg').addEventListener('click', () => copyText(
+    `Hi, here are Beyond Scrumptious's documents for ${q.event_type ? `the ${q.event_type.toLowerCase()}` : 'the event'}${q.event_date ? ` on ${longDate(q.event_date)}` : ''}: risk assessment, PAT test certificate, insurance and food hygiene certificates.\n${v.link}`,
+    'Message'));
+  document.getElementById('venue-new').addEventListener('click', async () => {
+    if (!confirm('Make a new link? The current link and QR code stop working straight away.')) return;
+    try { await api(`/api/quotes/${quoteId}/venue/new-link`, { method: 'POST' }); toast('New link made'); refresh(); } catch (err) { toast(err.message, true); }
+  });
+  document.getElementById('venue-risk').addEventListener('click', async (e) => {
+    const button = e.target;
+    button.disabled = true;
+    try {
+      if (unsavedChanges) await save();
+      const [quote, prepNow, settings, me] = await Promise.all([api(`/api/quotes/${quoteId}`), api(`/api/quotes/${quoteId}/prep`), api('/api/settings'), mePromise]);
+      const p = prepNow.data;
+      const gaps = [['venue_address', 'venue address'], ['arrival_time', 'arrival time'], ['service_time', 'serving times'], ['power_setup', 'power & setup']]
+        .filter(([k]) => !String(p[k] || '').trim()).map(([, l]) => l);
+      if (gaps.length && !confirm(`The event prep sheet doesn't have: ${gaps.join(', ')}. These will be left off the risk assessment.\n\nMake it anyway?`)) {
+        button.disabled = false;
+        return;
+      }
+      button.textContent = 'Making…';
+      const outdoor = document.getElementById('venue-outdoor').checked;
+      const rows = riskRowsFor(v.risk_rows, riskTags(quote), outdoor);
+      const blob = await buildRiskAssessmentPdf(quote, p, { services: v.services, outdoor, rows, assessor: firstName(me.email) }, settings);
+      await uploadVenueDoc(blob, `Risk assessment ${quote.reference}.pdf`, { quote_id: quoteId, kind: 'risk_assessment', title: 'Risk assessment' });
+      toast('Risk assessment saved to the venue link');
+      refresh();
+    } catch (err) {
+      toast(`Couldn't make the risk assessment: ${err.message}`, true);
+      button.disabled = false;
+    }
+  });
+  bindVenueUpload('vb', { quote_id: quoteId }, refresh);
+  bindVenueRemove(box, refresh);
+}
+
+async function renderVenueDocs() {
+  const data = await api('/api/venue-docs');
+  app.innerHTML = `
+    <h1>Venue documents</h1>
+    <p class="muted">Documents here are on every confirmed booking's venue link: PAT test certificate, public liability insurance, food hygiene certificates
+      and anything else venues ask for. Each booking's link, QR code and risk assessment are on its quote page.
+      Expired documents are hidden from venues, and the morning summary reminds you a month before anything expires.</p>
+    <div class="panel">
+      <h2 style="margin-top:0">Business documents</h2>
+      ${data.docs.length ? `<ul class="doc-list">${data.docs.map((d) => venueDocLine(d, { removable: true })).join('')}</ul>` : '<p class="muted">None yet. Start with your PAT test certificate and insurance.</p>'}
+      <h3>Add a document</h3>
+      ${venueUploadForm(data.kinds, 'bd')}
+      <p class="admin-note">Only admins can change business documents.</p>
+    </div>
+    <div class="panel">
+      <h2 style="margin-top:0">Risk assessment hazards</h2>
+      <p class="muted">One hazard per line: <code>Applies to | Hazard | Who might be harmed | Control measures | Risk</code>.
+        "Applies to" is <code>All</code>, <code>Pancake</code>, <code>Croffle</code>, <code>Cake</code> or <code>Outdoor</code> (several separated by commas);
+        each booking's risk assessment only includes the rows for its services. Changes apply the next time you create or update a risk assessment.</p>
+      <textarea id="risk-rows" class="tall" style="min-height:360px">${esc(data.risk_rows)}</textarea><br>
+      <button id="risk-save" class="primary admin-only">Save hazards</button>
+    </div>`;
+  bindVenueUpload('bd', {}, route);
+  bindVenueRemove(app, route);
+  const rows = document.getElementById('risk-rows');
+  rows.addEventListener('input', () => { unsavedChanges = true; });
+  document.getElementById('risk-save').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    try { await api('/api/venue-docs/risk-template', { method: 'PUT', json: { rows: rows.value } }); unsavedChanges = false; toast('Saved'); } catch (err) { toast(err.message, true); } finally { e.target.disabled = false; }
   });
 }
