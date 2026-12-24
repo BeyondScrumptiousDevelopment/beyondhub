@@ -223,6 +223,16 @@ Anything unknown shows as "To be confirmed", so fill in the prep sheet (**Fill f
 - **PDF:** the agreement downloads from the Hub, signed or not, laid out like the branded Terms & Conditions, with the electronic signature record in place of the signature lines.
 - **Terms & Conditions:** the branded PDF (August 2026) is at `sign.beyondscrumptious.com/terms` for clients, and linked from Settings for staff.
 
+### Toppings, sauces and what to send the client
+
+- **Toppings and sauces:** tick them on the event prep sheet (the counter shows e.g. "4 of 4 (Deluxe)"; premium choices are greyed out for Classic).
+  They're saved in Selections as `Toppings: …` and `Sauces: …` lines, which the agreement reads. Pasted lists under a "Toppings" or
+  "Sauces" heading work too.
+- **Agreements are a snapshot:** if you change the quote or prep sheet after generating the agreement, press **Update with latest details**
+  on the quote (unsigned agreements only). It keeps the same number and downloads the new PDF.
+- **Sending it:** download the agreement PDF and the deposit invoice, then **Copy message** for a ready-made WhatsApp or email text with the
+  Terms & Conditions link (`https://sign.beyondscrumptious.com/terms`, the branded PDF, public). **T&Cs (PDF)** downloads the same file to attach.
+
 ## Manual quotes and invoices
 
 - **Write a quote manually** (home page and Quotes page) opens a blank quote to fill in yourself.
@@ -251,7 +261,7 @@ and the random code at the end means nobody can guess another booking's link. No
 - **Risk assessment:** **Create risk assessment** builds a branded PDF for that event from the quote and the prep sheet (venue, address, times,
   power, access, dietary needs) and the hazards that apply to its services (pancake, croffle, cake, and weather if it's outdoors). It's saved to
   the link straight away; **Update** replaces it. The hazards are edited under **Venue docs → Risk assessment hazards**, one per line:
-  `Applies to | Hazard | Who might be harmed | Control measures | Risk`.
+  `Applies to | Hazard | Who is at risk | Risk level | Control measures | Further action` (from your Risk Assessment template).
 - **Business documents** (**Venue docs** in the menu): upload your PAT test certificate, public liability insurance, food hygiene certificates and
   so on once, with their expiry dates, and they appear on every booking's link. Expired documents are hidden from venues, and the morning summary
   lists anything expiring within 30 days and events this week without a risk assessment. PDFs and photos (JPEG, PNG) up to 10 MB.

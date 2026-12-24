@@ -104,9 +104,52 @@ function splitContact(value: string): [string, string] {
   return [value.replace(phone[1], '').replace(/\s{2,}/g, ' ').replace(/[,;–-]\s*$/, '').trim(), phone[1].trim()];
 }
 
-function pickLine(text: string, label: RegExp): string {
-  const line = text.split('\n').find((l) => label.test(l));
-  return line ? line.replace(label, '').replace(/^[\s:–-]+/, '').trim() : '';
+// The menu, for reading selections that were pasted without "Toppings:" / "Sauces:" labels.
+// Only names that can't be confused between the two lists (e.g. "Biscoff" is both).
+const TOPPING_NAMES = ['Oreo crumbs', 'Biscoff crumbs', 'sprinkles', 'mini marshmallows', 'Smarties', 'kunafa', 'fresh chopped strawberries', 'strawberries', 'cake pieces', 'hazelnuts', 'pistachios'];
+const SAUCE_NAMES = ['milk chocolate', 'white chocolate', 'mango', 'cookies & cream', 'cookies and cream', 'chocolate hazelnut', 'pistachio sauce', 'Biscoff sauce'];
+
+/**
+ * Reads the toppings and sauces from the prep sheet's selections, however they were written:
+ * "Toppings: Oreo, sprinkles", a "Toppings" heading followed by one per line or bullets, or (failing
+ * that) the menu names found anywhere in the text.
+ */
+export function parseSelections(text: string): { toppings: string[]; sauces: string[] } {
+  const out = { toppings: [] as string[], sauces: [] as string[] };
+  let current: 'toppings' | 'sauces' | null = null;
+  let bulleted: boolean | null = null;
+  const add = (value: string) => {
+    if (!current) return;
+    for (const part of value.split(/[,;]|\s\+\s|\band\b(?!\s*cream)/i)) {
+      const item = part.replace(/^[\s•*·▪◦\d.)–—-]+/, '').replace(/\s+/g, ' ').trim();
+      if (item && !out[current].some((x) => x.toLowerCase() === item.toLowerCase())) out[current].push(item);
+    }
+  };
+  for (const raw of text.replace(/\r/g, '').split('\n')) {
+    const line = raw.trim();
+    if (!line) { current = null; continue; }
+    const label = /^[\s•*·▪◦-]*(?:(?:standard|premium|chosen|agreed|selected|the)\s+)?(toppings?|sauces?)\b\s*(?:\([^)]*\)|[x×]\s*\d+)?\s*[:–—-]?\s*(.*)$/i.exec(line);
+    if (label) {
+      current = /^t/i.test(label[1]) ? 'toppings' : 'sauces';
+      bulleted = null;
+      add(label[2]);
+      if (label[2].trim()) current = null; // "Toppings: a, b" is complete on its line
+      continue;
+    }
+    if (/^[\s•*·-]*[A-Za-z][A-Za-z /&]{1,30}:/.test(line)) { current = null; continue; } // another label, e.g. "Package:"
+    // A list under a heading: if it starts with bullets, the first line without one ends it.
+    const isBullet = /^[•*·▪◦–—-]|^\d+[.)]\s/.test(line);
+    if (current && bulleted === null) bulleted = isBullet;
+    if (current && bulleted && !isBullet) current = null;
+    add(line);
+  }
+  if (!out.toppings.length && !out.sauces.length) {
+    const lower = text.toLowerCase();
+    const found = (names: string[]) => names.filter((n) => lower.includes(n.toLowerCase()));
+    out.toppings = found(TOPPING_NAMES).filter((n, _, all) => !(n === 'strawberries' && all.includes('fresh chopped strawberries')));
+    out.sauces = found(SAUCE_NAMES).filter((n) => n !== 'cookies and cream' || !lower.includes('cookies & cream'));
+  }
+  return out;
 }
 
 export interface AgreementInputs {
@@ -131,6 +174,7 @@ export function buildContent(
   const t = computeTotals(items, quote.discount_pence, quote.vat_rate_percent, quote.deposit_percent, quote.deposit_fixed_pence);
   const deposit = t.deposit_pence > 0 && t.deposit_pence < t.total_pence ? t.deposit_pence : 0;
   const prep = inputs.prep;
+  const picked = parseSelections(prep.selections);
   const service = serviceFor(items, quote.event_type);
   const [contactName, contactPhone] = splitContact(prep.contact_on_day);
   const [start, finish] = splitTimes(prep.service_time || quote.event_time);
@@ -170,8 +214,8 @@ export function buildContent(
     contact_name: orTbc(contactName),
     contact_phone: orTbc(contactPhone),
     package: orTbc(pkg),
-    toppings: orTbc(pickLine(prep.selections, /^\s*toppings?\b/i)),
-    sauces: orTbc(pickLine(prep.selections, /^\s*sauces?\b/i)),
+    toppings: orTbc(picked.toppings.join(', ')),
+    sauces: orTbc(picked.sauces.join(', ')),
     extras: extras.length ? extras.join('; ') : 'None',
     serving_duration: orTbc(duration),
     serving_start: orTbc(start),
@@ -290,6 +334,22 @@ export async function createAgreement(
       if (attempt >= 3 || !String(err).includes('UNIQUE')) throw err;
     }
   }
+}
+
+/** Rebuilds an unsigned agreement from the latest quote and prep sheet, keeping its number. */
+export async function refreshAgreement(
+  db: D1Database,
+  row: AgreementRow,
+  quote: QuoteRow,
+  settings: Settings & { agreement_template: string; terms_url: string },
+  inputs: AgreementInputs,
+): Promise<void> {
+  if (row.status !== 'sent') throw new UserError('Only agreements that are not signed yet can be updated.', 409);
+  const content = JSON.stringify(buildContent(quote, settings, row.number, inputs));
+  const result = await db.prepare(
+    "UPDATE agreements SET content = ?, content_hash = ?, updated_at = datetime('now') WHERE id = ? AND status = 'sent'",
+  ).bind(content, await sha256(content), row.id).run();
+  if (!result.meta.changes) throw new UserError('Only agreements that are not signed yet can be updated.', 409);
 }
 
 /** Replaces the signing link (the old one stops working) and extends it by another LINK_DAYS days. */

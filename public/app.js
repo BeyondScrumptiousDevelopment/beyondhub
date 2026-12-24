@@ -894,8 +894,18 @@ async function renderQuote(id) {
         <div class="row"><button data-agr-pdf="${current.id}" class="primary">Download PDF</button>
         <button data-agr-void="${current.id}" class="danger admin-only">Void</button></div>`;
     } else if (!online) {
-      box.innerHTML = `<p>${badge('sent')} <strong>${esc(current.number)}</strong> generated on ${esc(formatDate(current.created_at))}. Download it, send it to the client to sign, and keep the signed copy in your Google Drive.</p>
+      const picks = parseSelectionLines((await api(`/api/quotes/${id}/prep`)).data.selections);
+      box.innerHTML = `<p>${badge('sent')} <strong>${esc(current.number)}</strong> generated on ${esc(formatDate(current.created_at))}${current.updated_at && current.updated_at !== current.created_at ? `, updated ${esc(formatDate(current.updated_at))}` : ''}.</p>
+        ${!picks.toppings.length || !picks.sauces.length ? `<div class="warn">No ${!picks.toppings.length && !picks.sauces.length ? 'toppings or sauces' : !picks.toppings.length ? 'toppings' : 'sauces'} on the <a href="#/prep/${id}">event prep sheet</a> yet, so the agreement says "To be confirmed". Tick them there, then press <strong>Update with latest details</strong>.</div>` : ''}
+        <ol class="send-steps">
+          <li>Download the agreement PDF${me.is_admin ? ' (your signature is already on it)' : ''}.</li>
+          <li>Send it to the client with the deposit invoice (under Invoices below) and the Terms &amp; Conditions link. <strong>Copy message</strong> writes the text for you.</li>
+          <li>When it comes back signed, press <strong>Mark as signed</strong> and keep the signed copy in your Google Drive.</li>
+        </ol>
         <div class="row"><button data-agr-pdf="${current.id}" class="primary">Download PDF</button>
+          <button id="agr-client-msg">Copy message</button>
+          <a class="button" href="/legal/beyond-scrumptious-terms-and-conditions-2026-08.pdf" target="_blank" rel="noopener">T&amp;Cs (PDF)</a>
+          <button id="agr-refresh">Update with latest details</button>
           <button id="agr-mark">Mark as signed</button>
           <button data-agr-void="${current.id}" class="danger admin-only">Void</button></div>
         <div id="agr-mark-form" class="grid" style="margin-top:10px" hidden>
@@ -909,6 +919,7 @@ async function renderQuote(id) {
           <div class="row" style="margin-top:8px"><button id="agr-copy" class="primary">Copy link</button><button id="agr-copy-msg">Copy WhatsApp message</button></div>`
           : '<p class="muted">For security the link is only shown when it\'s created. If you need it again, create a new link; the old one stops working.</p>'}
         <div class="row" style="margin-top:8px"><button id="agr-renew">Create a new link</button>
+          <button id="agr-refresh">Update with latest details</button>
           <button data-agr-pdf="${current.id}">Download PDF</button>
           <button data-agr-void="${current.id}" class="danger admin-only">Void</button></div>`;
     }
@@ -920,8 +931,11 @@ async function renderQuote(id) {
         // The agreement fills its blanks from the event prep sheet, so point out what's still empty.
         const { data: prep } = await api(`/api/quotes/${id}/prep`);
         const missing = [['service_time', 'serving times'], ['arrival_time', 'arrival time'], ['contact_on_day', 'on-the-day contact'],
-          ['venue_address', 'venue address'], ['selections', 'toppings and sauces']].filter(([k]) => !String(prep[k] || '').trim()).map(([, l]) => l);
-        if (missing.length && !confirm(`The event prep sheet doesn't have: ${missing.join(', ')}. These will show as "To be confirmed" in the agreement.\n\nTip: open the Event prep sheet and use "Fill from chat" first.\n\nCreate the agreement anyway?`)) {
+          ['venue_address', 'venue address']].filter(([k]) => !String(prep[k] || '').trim()).map(([, l]) => l);
+        const picks = parseSelectionLines(prep.selections);
+        if (!picks.toppings.length) missing.push('toppings');
+        if (!picks.sauces.length) missing.push('sauces');
+        if (missing.length && !confirm(`The event prep sheet doesn't have: ${missing.join(', ')}. These will show as "To be confirmed" in the agreement.\n\nTip: open the Event prep sheet, tick the toppings and sauces, and use "Fill from chat" first.\n\nCreate the agreement anyway?`)) {
           create.disabled = false;
           return;
         }
@@ -940,6 +954,27 @@ async function renderQuote(id) {
     if (renew) renew.addEventListener('click', async () => {
       if (!confirm('Create a new signing link? The old link will stop working.')) return;
       try { lastLink = (await api(`/api/agreements/${current.id}/link`, { method: 'POST' })).link; renderAgreementBox(); } catch (err) { toast(err.message, true); }
+    });
+    const refresh = document.getElementById('agr-refresh');
+    if (refresh) refresh.addEventListener('click', async () => {
+      refresh.disabled = true;
+      try {
+        if (unsavedChanges) await save();
+        await api(`/api/agreements/${current.id}/refresh`, { method: 'POST' });
+        if (online) toast('Agreement updated. The client sees the new details at the same link.');
+        else { toast('Agreement updated with the latest quote and prep sheet. Downloading the new PDF…'); await downloadAgreement(current.id); }
+        renderAgreementBox();
+      } catch (err) { toast(err.message, true); refresh.disabled = false; }
+    });
+    const clientMsg = document.getElementById('agr-client-msg');
+    if (clientMsg) clientMsg.addEventListener('click', () => {
+      const c = collect();
+      const first = String(c.client_name || '').split(' ')[0];
+      copyText(`Hi${first ? ' ' + first : ''},\n\nThank you for booking ${settings.business_name} for your ${(c.event_type || 'event').toLowerCase()}${c.event_date ? ' on ' + longDate(c.event_date) : ''}! `
+        + `Attached are your booking agreement (${current.number}) and your invoice.\n\n`
+        + `Please read our Terms & Conditions here: ${me.terms_link || 'https://sign.beyondscrumptious.com/terms'}\n\n`
+        + 'Then check the details in the agreement, sign it and send it back to us. If anything needs changing, just let us know.\n\n'
+        + `Thank you!\n${settings.business_name}`, 'Message');
     });
     const mark = document.getElementById('agr-mark');
     if (mark) mark.addEventListener('click', () => { document.getElementById('agr-mark-form').hidden = false; });
@@ -1759,6 +1794,65 @@ function prepFacts(q) {
   };
 }
 
+// The pancake menu from the SOP. Croffle selections use the same list for now.
+const PICK_MENU = {
+  toppings: {
+    standard: ['Oreo crumbs', 'Biscoff crumbs', 'Sprinkles', 'Mini marshmallows', 'Smarties'],
+    premium: ['Kunafa', 'Fresh chopped strawberries', 'Cake pieces', 'Hazelnuts', 'Pistachios'],
+  },
+  sauces: {
+    standard: ['Milk chocolate', 'White chocolate', 'Biscoff', 'Mango'],
+    premium: ['Cookies & cream', 'Pistachio', 'Chocolate hazelnut'],
+  },
+};
+
+const SELECTION_LABEL = /^[\s•*·▪◦-]*(?:(?:standard|premium|chosen|agreed|selected|the)\s+)?(toppings?|sauces?)\b\s*(?:\([^)]*\)|[x×]\s*\d+)?\s*[:–—-]?\s*(.*)$/i;
+
+/** Toppings and sauces in the Selections text, and which lines they came from (same rules as the agreement). */
+function parseSelectionLines(text) {
+  const out = { toppings: [], sauces: [], used: new Set() };
+  let current = null;
+  let bulleted = null;
+  const add = (value) => {
+    if (!current) return;
+    for (const part of value.split(/[,;]|\s\+\s|\band\b(?!\s*cream)/i)) {
+      const item = part.replace(/^[\s•*·▪◦\d.)–—-]+/, '').replace(/\s+/g, ' ').trim();
+      if (item && !out[current].some((x) => x.toLowerCase() === item.toLowerCase())) out[current].push(item);
+    }
+  };
+  String(text || '').replace(/\r/g, '').split('\n').forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line) { current = null; return; }
+    const label = SELECTION_LABEL.exec(line);
+    if (label) {
+      current = /^t/i.test(label[1]) ? 'toppings' : 'sauces';
+      bulleted = null;
+      out.used.add(i);
+      add(label[2]);
+      if (label[2].trim()) current = null; // "Toppings: a, b" is complete on its line
+      return;
+    }
+    if (/^[\s•*·-]*[A-Za-z][A-Za-z /&]{1,30}:/.test(line)) { current = null; return; }
+    // A list under a heading: if it starts with bullets, the first line without one ends it.
+    const isBullet = /^[•*·▪◦–—-]|^\d+[.)]\s/.test(line);
+    if (current && bulleted === null) bulleted = isBullet;
+    if (current && bulleted && !isBullet) current = null;
+    if (current) { out.used.add(i); add(line); }
+  });
+  return out;
+}
+
+/** Replaces the toppings and sauces in the Selections text with two tidy lines, keeping everything else. */
+function writeSelectionLines(text, toppings, sauces) {
+  const { used } = parseSelectionLines(text);
+  const rest = String(text || '').replace(/\r/g, '').split('\n').filter((_, i) => !used.has(i));
+  while (rest.length && !rest[0].trim()) rest.shift();
+  const lines = [];
+  if (toppings.length) lines.push(`Toppings: ${toppings.join(', ')}`);
+  if (sauces.length) lines.push(`Sauces: ${sauces.join(', ')}`);
+  return [...lines, ...rest].join('\n').trim();
+}
+
 async function renderPrep(quoteId) {
   const [q, prepRes, settings] = await Promise.all([api(`/api/quotes/${quoteId}`), api(`/api/quotes/${quoteId}/prep`), api('/api/settings')]);
   const facts = prepFacts(q);
@@ -1788,7 +1882,9 @@ async function renderPrep(quoteId) {
       <h2>Allergies & dietary</h2>
       <textarea data-prep="allergies" placeholder="None noted yet. Confirm in writing before the event.">${esc(prep.allergies)}</textarea>
       <h2>Selections</h2>
+      <div id="picker"></div>
       <textarea data-prep="selections" placeholder="Package, toppings, sauces, flavours…">${esc(prep.selections)}</textarea>
+      <p class="muted">Tick the toppings and sauces above, or type them here as <code>Toppings: …</code> and <code>Sauces: …</code> lines. The booking agreement takes them from here.</p>
       <h2>Design & customisation</h2>
       <textarea data-prep="design_notes">${esc(prep.design_notes)}</textarea>
       <h2>Notes for the team</h2>
@@ -1832,7 +1928,49 @@ async function renderPrep(quoteId) {
     unsavedChanges = true;
     drawChecklist();
   });
-  app.querySelectorAll('[data-prep]').forEach((el) => el.addEventListener('input', () => { prep[el.dataset.prep] = el.value; unsavedChanges = true; }));
+  app.querySelectorAll('[data-prep]').forEach((el) => el.addEventListener('input', () => {
+    prep[el.dataset.prep] = el.value;
+    unsavedChanges = true;
+    if (el.dataset.prep === 'selections') drawPicker();
+  }));
+
+  // Toppings and sauces as tick boxes (pancake and croffle stations), kept in step with the Selections text.
+  const picker = document.getElementById('picker');
+  const selectionsBox = app.querySelector('[data-prep="selections"]');
+  const pkg = (/\b(Classic|Deluxe|Signature)\b/.exec((q.line_items || []).map((i) => i.description).join(' ')) || [])[1] || '';
+  const allowed = { Classic: 2, Deluxe: 4, Signature: 6 }[pkg] || 0;
+  function drawPicker() {
+    if (!['pancake', 'croffle'].includes(facts.product)) { picker.innerHTML = ''; return; }
+    const chosen = parseSelectionLines(prep.selections);
+    const group = (key, label, menu) => {
+      const picked = chosen[key];
+      const known = [...menu.standard, ...menu.premium];
+      const others = picked.filter((p) => !known.some((k) => k.toLowerCase() === p.toLowerCase()));
+      const has = (name) => picked.some((p) => p.toLowerCase() === name.toLowerCase());
+      const chip = (name, premium) => {
+        const blocked = premium && pkg === 'Classic' && !has(name);
+        return `<label class="chip${has(name) ? ' on' : ''}${premium ? ' premium' : ''}"${blocked ? ' title="Classic includes standard choices only"' : ''}>
+          <input type="checkbox" data-pick="${key}" value="${esc(name)}" ${has(name) ? 'checked' : ''} ${blocked ? 'disabled' : ''}>${esc(name)}${premium ? ' <small>premium</small>' : ''}</label>`;
+      };
+      const count = picked.length;
+      const state = allowed ? ` <span class="${count > allowed ? 'over' : count === allowed ? 'done' : 'muted'}">${count} of ${allowed}${pkg ? ` (${pkg})` : ''}</span>` : ` <span class="muted">${count} chosen</span>`;
+      return `<div class="pick-group"><strong>${label}</strong>${state}
+        <div class="chips">${menu.standard.map((n) => chip(n, false)).join('')}${menu.premium.map((n) => chip(n, true)).join('')}</div>
+        <input data-pick-other="${key}" placeholder="Other ${label.toLowerCase()} (separate with commas)" value="${esc(others.join(', '))}"></div>`;
+    };
+    picker.innerHTML = group('toppings', 'Toppings', PICK_MENU.toppings) + group('sauces', 'Sauces', PICK_MENU.sauces);
+  }
+  function pickerChanged() {
+    const read = (key) => [
+      ...[...picker.querySelectorAll(`[data-pick="${key}"]:checked`)].map((el) => el.value),
+      ...picker.querySelector(`[data-pick-other="${key}"]`).value.split(',').map((x) => x.trim()).filter(Boolean),
+    ];
+    prep.selections = writeSelectionLines(prep.selections, read('toppings'), read('sauces'));
+    selectionsBox.value = prep.selections;
+    unsavedChanges = true;
+  }
+  picker.addEventListener('change', (e) => { if (e.target.matches('[data-pick], [data-pick-other]')) { pickerChanged(); drawPicker(); } });
+  drawPicker();
 
   const save = async () => {
     await api(`/api/quotes/${quoteId}/prep`, { method: 'PUT', json: { data: prep } });
@@ -2485,7 +2623,7 @@ async function renderVenueDocs() {
     </div>
     <div class="panel">
       <h2 style="margin-top:0">Risk assessment hazards</h2>
-      <p class="muted">One hazard per line: <code>Applies to | Hazard | Who might be harmed | Control measures | Risk</code>.
+      <p class="muted">One hazard per line: <code>Applies to | Hazard | Who is at risk | Risk level | Control measures | Further action</code>.
         "Applies to" is <code>All</code>, <code>Pancake</code>, <code>Croffle</code>, <code>Cake</code> or <code>Outdoor</code> (several separated by commas);
         each booking's risk assessment only includes the rows for its services. Changes apply the next time you create or update a risk assessment.</p>
       <textarea id="risk-rows" class="tall" style="min-height:360px">${esc(data.risk_rows)}</textarea><br>

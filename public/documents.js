@@ -792,6 +792,9 @@ async function downloadPrepDocument(q, prep, facts, settings, venueLink = '') {
 
 // ---------- Risk assessment (shown to venues on the booking's documents link) ----------
 
+/** Who venues contact about the risk assessment (from the Beyond Scrumptious template). */
+const RISK_CONTACT = { name: 'Naavyen Patel', email: 'naavyen@beyondscrumptious.com', phone: '+44 7933 903000' };
+
 const OUTDOOR_WORDS = /\b(outdoors?|outside|garden|marquee|field|gazebo|tent|festival|park|lawn|courtyard|terrace)\b/i;
 
 /** Which services a booking has, from its line items: pancake, croffle, cake. */
@@ -809,8 +812,9 @@ function looksOutdoor(q, prep) {
 }
 
 /**
- * The hazard rows that apply to this booking. Each line of the template is
- * "Applies to | Hazard | Who might be harmed | Control measures | Risk".
+ * The hazard rows that apply to this booking, as [hazard, who is at risk, risk level, control measures, further action].
+ * Each line of the template is "Applies to | Hazard | Who is at risk | Risk level | Control measures | Further action"
+ * (the older five-column "Applies to | Hazard | Who | Controls | Risk" still works).
  */
 function riskRowsFor(template, tags, outdoor) {
   const have = new Set([...tags, ...(outdoor ? ['outdoor'] : [])]);
@@ -822,7 +826,9 @@ function riskRowsFor(template, tags, outdoor) {
       if (!wants.length || wants.includes('all')) return true;
       return wants.some((w) => have.has(w.replace(/s$/, '')) || (unknownServices && w !== 'outdoor'));
     })
-    .map(([, hazard, who, controls, risk = '']) => [hazard, who, controls, risk]);
+    .map((cells) => (cells.length >= 6
+      ? [cells[1], cells[2], cells[3], cells[4], cells[5]]
+      : [cells[1], cells[2], cells[4] || '', cells[3], '']));
 }
 
 /** Builds the booking's risk assessment and returns it as a PDF Blob. */
@@ -862,12 +868,13 @@ async function buildRiskAssessmentPdf(q, prep, opts, settings) {
   window.autoTable(doc, {
     startY: flow.y - 2,
     margin: { left: L, right: DOC.pageW - R, top: 40, bottom: 22 },
-    head: [['HAZARD', 'WHO MIGHT BE HARMED', 'CONTROL MEASURES', 'RISK']],
+    head: [['HAZARD', 'WHO IS AT RISK', 'RISK LEVEL', 'CONTROL MEASURES', 'FURTHER ACTION']],
+    rowPageBreak: 'avoid',
     body: opts.rows.map((r) => r.map(docText)),
     theme: 'plain',
     styles: { font: 'DMSans', fontSize: 8, textColor: DOC.slate, cellPadding: { top: 3, bottom: 3, left: 2, right: 2 }, valign: 'top', overflow: 'linebreak' },
     headStyles: { font: 'DMSans', fontSize: 6.2, textColor: DOC.navy, cellPadding: { top: 1, bottom: 3, left: 2, right: 2 } },
-    columnStyles: { 0: { cellWidth: 44, textColor: DOC.navy }, 1: { cellWidth: 28 }, 2: { cellWidth: 'auto' }, 3: { cellWidth: 16, textColor: DOC.navy } },
+    columnStyles: { 0: { cellWidth: 36, textColor: DOC.navy }, 1: { cellWidth: 26 }, 2: { cellWidth: 17, textColor: DOC.navy }, 3: { cellWidth: 'auto' }, 4: { cellWidth: 21 } },
     didDrawCell: (data) => {
       if (data.section === 'head' && data.column.index === 0) rule(doc, L, data.cell.y + data.cell.height, R, DOC.navy, 0.3);
       if (data.section === 'body' && data.column.index === 0) rule(doc, L, data.cell.y + data.cell.height, R);
@@ -883,6 +890,11 @@ async function buildRiskAssessmentPdf(q, prep, opts, settings) {
     ['Review', 'Reviewed on arrival with the venue, and updated if the setup or conditions change on the day.'],
     ['Documents', 'PAT test certificate, public liability insurance and food hygiene certificates are available on the same page as this assessment.'],
   ], { labelWidth: 40 });
+
+  flow.ensure(26);
+  flow.heading('Questions');
+  flow.para('For any further questions, please feel free to contact me directly:', { color: DOC.navy, gap: 1 });
+  flow.rows([['Name', RISK_CONTACT.name], ['Email', RISK_CONTACT.email], ['Phone / WhatsApp', RISK_CONTACT.phone]], { labelWidth: 40 });
 
   drawFooters(doc, settings, 'RISK ASSESSMENT');
   doc.setProperties({ title: `Risk assessment ${q.reference}`, author: settings.business_name });

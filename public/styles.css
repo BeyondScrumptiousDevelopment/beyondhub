@@ -234,3 +234,15 @@ label.check input { width: auto; }
 .doc-list li:last-child { border-bottom: 0; }
 .doc-list li.expired strong { text-decoration: line-through; }
 .venue-upload { margin-top: 10px; }
+
+/* Toppings and sauces picker on the prep sheet */
+.pick-group { margin: 6px 0 14px; }
+.pick-group .over { color: var(--danger); font-size: 13px; font-weight: 600; }
+.pick-group .done { color: var(--ok); font-size: 13px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.chip { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; padding: 6px 12px; border: 1px solid var(--border); border-radius: 99px; cursor: pointer; font-size: 14px; background: #fff; }
+.chip input { width: auto; margin: 0; }
+.chip.on { border-color: var(--accent); background: var(--accent-soft, #eef4fb); }
+.chip small { color: var(--muted); font-size: 11px; }
+.chip:has(input:disabled) { opacity: .45; cursor: not-allowed; }
+.send-steps { margin: 6px 0 12px; padding-left: 20px; } .send-steps li { margin: 3px 0; }

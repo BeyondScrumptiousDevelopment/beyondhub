@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { HTTPException } from 'hono/http-exception';
 import type { AppContext, Env } from './env';
@@ -16,7 +16,9 @@ import * as social from './social';
 import { PIPELINE_SQL, STAGES, stageOf, ukToday, type PipelineQuote } from './pipeline';
 import { getReminderSettings, recipients, runScheduled, waitedFor, waitingThreads } from './reminders';
 import { sendToSubscriptions, validateSubscription, vapidKeys } from './webpush';
-import { agreementToJson, createAgreement, findByToken, renewLink, type AgreementContent, type AgreementRow } from './agreements';
+import {
+  agreementToJson, createAgreement, findByToken, refreshAgreement, renewLink, type AgreementContent, type AgreementInputs, type AgreementRow,
+} from './agreements';
 import { messagePage, signPage, signedPage } from './signpage';
 import * as venue from './venuedocs';
 import { emptyPrep, extractPrep, sanitisePrep, type PrepData } from './prep';
@@ -298,7 +300,11 @@ app.onError((err, c) => {
 });
 
 app.get('/api/me', (c) =>
-  c.json({ email: c.get('userEmail'), domain: c.env.ALLOWED_DOMAIN, is_admin: c.get('isAdmin'), online_signing: onlineSigning(c.env) }),
+  c.json({
+    email: c.get('userEmail'), domain: c.env.ALLOWED_DOMAIN, is_admin: c.get('isAdmin'), online_signing: onlineSigning(c.env),
+    // The branded T&Cs PDF on the public address, for sending to clients.
+    terms_link: `https://${c.env.SIGNING_HOST || 'sign.beyondscrumptious.com'}/terms`,
+  }),
 );
 
 // --- Home page ---------------------------------------------------------------
@@ -844,7 +850,7 @@ const signingLink = (c: { env: Env }, token: string) => `https://${c.env.SIGNING
 
 app.get('/api/quotes/:id/agreements', async (c) => {
   const { results } = await c.env.DB.prepare(
-    `SELECT id, number, status, expires_at, signed_name, signed_at, created_by, created_at FROM agreements
+    `SELECT id, number, status, expires_at, signed_name, signed_at, created_by, created_at, updated_at FROM agreements
      WHERE quote_id = ? ORDER BY id`,
   )
     .bind(idParam(c.req.param('id')))
@@ -852,23 +858,38 @@ app.get('/api/quotes/:id/agreements', async (c) => {
   return c.json(results);
 });
 
-app.post('/api/quotes/:id/agreements', async (c) => {
-  const quote = await c.env.DB.prepare('SELECT * FROM quotes WHERE id = ?').bind(idParam(c.req.param('id'))).first<QuoteRow>();
-  if (!quote) throw new UserError('Not found', 404);
-  // The agreement's blanks are filled from the quote and the event prep sheet.
+/** What an agreement is filled from, besides the quote: the prep sheet, the deposit invoice and (for admins) the signature. */
+async function agreementInputs(c: Context<AppContext>, quote: QuoteRow): Promise<AgreementInputs> {
   const deposit = await c.env.DB.prepare(
     "SELECT number FROM invoices WHERE quote_id = ? AND kind IN ('deposit', 'full') AND status <> 'void' ORDER BY id LIMIT 1",
   )
     .bind(quote.id)
     .first<{ number: string }>();
-  const { id, token } = await createAgreement(c.env.DB, quote, await getSettings(c.env.DB), {
+  return {
     prep: (await loadPrep(c.env.DB, quote.id)).data,
     paymentReference: deposit?.number ?? '',
     // The owner's signature is only applied when the owner (an admin) generates the agreement.
     businessSignature: c.get('isAdmin') ? { name: 'Naavyen Patel', applied_by: c.get('userEmail') } : null,
-  }, c.get('userEmail'));
+  };
+}
+
+app.post('/api/quotes/:id/agreements', async (c) => {
+  const quote = await c.env.DB.prepare('SELECT * FROM quotes WHERE id = ?').bind(idParam(c.req.param('id'))).first<QuoteRow>();
+  if (!quote) throw new UserError('Not found', 404);
+  // The agreement's blanks are filled from the quote and the event prep sheet.
+  const { id, token } = await createAgreement(c.env.DB, quote, await getSettings(c.env.DB), await agreementInputs(c, quote), c.get('userEmail'));
   // With online signing off, the agreement is downloaded and sent by hand, so no link is given out.
   return c.json({ id, link: onlineSigning(c.env) ? signingLink(c, token) : '' }, 201);
+});
+
+/** Refills an unsigned agreement from the latest quote and prep sheet (e.g. after choosing toppings). */
+app.post('/api/agreements/:id/refresh', async (c) => {
+  const row = await c.env.DB.prepare('SELECT * FROM agreements WHERE id = ?').bind(idParam(c.req.param('id'))).first<AgreementRow>();
+  if (!row) throw new UserError('Not found', 404);
+  const quote = await c.env.DB.prepare('SELECT * FROM quotes WHERE id = ?').bind(row.quote_id).first<QuoteRow>();
+  if (!quote) throw new UserError('Not found', 404);
+  await refreshAgreement(c.env.DB, row, quote, await getSettings(c.env.DB), await agreementInputs(c, quote));
+  return c.json({ ok: true });
 });
 
 app.get('/api/agreements/:id', async (c) => {
